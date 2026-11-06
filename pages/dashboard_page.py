@@ -321,7 +321,7 @@ class DashboardPage:
     # --- Import data ---
     def reload_from_disk(self):
         # Re-read tasks.json from disk and refresh visible widgets
-        self.store = TasksStore(self._data_dir)
+        self.store = TasksStore(self._data_dir, app=self.app)
         try:
             self._refresh_todo_feed()
             self._draw_calendar()
@@ -1805,6 +1805,28 @@ class DashboardPage:
             kind_other = (v_kind_other.get() or "").strip() if kind == "OTHER" else ""
             client_name = v_client_name.get().strip() or None
             client_idx = next((i for i,c in enumerate(getattr(self.app, "items", [])) if c.get("name") == client_name), None)
+            try:
+                from utils.helpers import canonical_client_id, client_id_for_save
+            except ModuleNotFoundError:
+                from vertex.utils.helpers import canonical_client_id, client_id_for_save
+
+            client_id = ""
+            if isinstance(client_idx, int) and 0 <= client_idx < len(getattr(self.app, "items", []) or []):
+                client_id = canonical_client_id(self.app.items[client_idx])
+
+            opened_client_name = init.get("client_name") or (self._client_name(init.get("client_idx")) or "")
+            client_id = client_id_for_save(
+                client_name,
+                client_id,
+                opened_client_name,
+                init.get("client_id", ""),
+            )
+            if client_name and not client_id:
+                messagebox.showerror(
+                    "Validation",
+                    "Selected client has no EIN/SSN id; cannot save task ownership.",
+                )
+                return
             method = v_method.get(); action_lead = int(v_action_lead.get())
             if method in ("mail","direct_deposit"): action_lead = max(action_lead, 2)
             if v_mode.get() == "one-off":
@@ -1893,6 +1915,7 @@ class DashboardPage:
                 "category": init.get("category", "other"),
                 "client_idx": client_idx,
                 "client_name": client_name,
+                "client_id": client_id,
                 "start_on": start_on or "",
                 "recurrence": rec_,
                 "due": due,

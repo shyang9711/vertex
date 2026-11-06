@@ -107,6 +107,128 @@ def normalize_ssn_digits(s: str) -> str:
     return "".join(PHONE_DIGITS_RE.findall(s or ""))[-9:]
 
 
+def canonical_client_id(client: dict) -> str:
+    """Stable task ownership key: ein:<9> or ssn:<9>. Empty if unavailable."""
+    if not isinstance(client, dict):
+        return ""
+    existing = str(client.get("id") or "").strip()
+    if existing.lower().startswith(("ein:", "ssn:")):
+        kind, _, rest = existing.partition(":")
+        digits = normalize_ein_digits(rest) if kind.lower() == "ein" else normalize_ssn_digits(rest)
+        if digits and len(digits) == 9:
+            return f"{kind.lower()}:{digits}"
+    is_individual = bool(client.get("is_individual")) or (
+        (client.get("entity_type") or "").strip().casefold() == "individual"
+    )
+    if is_individual:
+        ssn9 = normalize_ssn_digits(client.get("ssn", "") or "")
+        return f"ssn:{ssn9}" if ssn9 else ""
+    ein9 = normalize_ein_digits(client.get("ein", "") or "")
+    return f"ein:{ein9}" if ein9 else ""
+
+
+def _split_task_client_id(raw: str):
+    """Return (prefix, digits). prefix is 'ein'/'ssn' or None. Digits are not truncated."""
+    s = (raw or "").strip()
+    low = s.lower()
+    if low.startswith("ein:") or low.startswith("ssn:"):
+        kind, _, rest = s.partition(":")
+        return kind.lower(), "".join(PHONE_DIGITS_RE.findall(rest))
+    return None, "".join(PHONE_DIGITS_RE.findall(s))
+
+
+def task_belongs_to_client(task: dict, client: dict) -> bool:
+    """True only when stable ids match. Ignores client_idx and name.
+
+    Prefixed ids (ein:/ssn:) must share that prefix and a 9-digit body.
+    Bare values match only when the whole digit string is exactly 9 digits.
+    """
+    if not isinstance(task, dict) or not isinstance(client, dict):
+        return False
+    want = canonical_client_id(client)
+    if not want:
+        return False
+    raw = str(task.get("client_id") or "").strip()
+    if not raw:
+        return False
+    if raw.casefold() == want.casefold():
+        return True
+    want_kind, _, want_digits = want.partition(":")
+    prefix, digits = _split_task_client_id(raw)
+    if len(digits) != 9 or digits != want_digits:
+        return False
+    if prefix is not None and prefix != want_kind:
+        return False
+    return True
+
+
+def _unique_client_canon_by_name(task: dict, clients: list) -> str:
+    name = (task.get("client_name") or task.get("company_name") or "").strip().casefold()
+    if not name:
+        return ""
+    hits = [c for c in clients if (c.get("name") or "").strip().casefold() == name]
+    if len(hits) != 1:
+        return ""
+    return canonical_client_id(hits[0])
+
+
+def heal_task_client_id(task: dict, clients: list) -> bool:
+    """
+    Fill/fix task['client_id'] from client_name when ownership id is missing
+    or matches no client. Never uses client_idx. Returns True if mutated.
+
+    A unique client_name wins over a bare digit id that resolves to a different
+    client. A prefixed ein:/ssn: id that already matches one client is only
+    normalized to that client's canonical id.
+    """
+    if not isinstance(task, dict):
+        return False
+    clients = [c for c in (clients or []) if isinstance(c, dict)]
+
+    raw = str(task.get("client_id") or "").strip()
+    matches = [c for c in clients if task_belongs_to_client(task, c)]
+    name_canon = _unique_client_canon_by_name(task, clients)
+    prefix, _digits = _split_task_client_id(raw)
+    digit_only = bool(raw) and prefix is None
+
+    def _write(canon: str) -> bool:
+        if not canon or raw == canon:
+            return False
+        task["client_id"] = canon
+        return True
+
+    # Bare digit hit must not be persisted when the name names someone else.
+    if digit_only and name_canon and matches:
+        return _write(name_canon)
+
+    if len(matches) == 1:
+        return _write(canonical_client_id(matches[0]))
+    if len(matches) > 1:
+        return False
+
+    return _write(name_canon)
+
+
+def client_id_for_save(client_name, live_client_id, init_client_name="", init_client_id="") -> str:
+    """client_id to persist from the task dialog.
+
+    An empty client name clears ownership. A resolved live id is kept.
+    init_client_id is kept only when the dialog still shows that same client
+    and live resolution did not produce an id.
+    """
+    name = str(client_name or "").strip()
+    if not name:
+        return ""
+    live = str(live_client_id or "").strip()
+    if live:
+        return live
+    init_name = str(init_client_name or "").strip()
+    init_id = str(init_client_id or "").strip()
+    if init_id and name.casefold() == init_name.casefold():
+        return init_id
+    return ""
+
+
 def normalize_logs(logs):
     """Normalize log entries to standard format."""
     out = []

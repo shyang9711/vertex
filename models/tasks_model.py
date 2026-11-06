@@ -197,12 +197,19 @@ class TasksStore:
                     LOG.warning("tasks.json unreadable; recovered from backup: %s", bak)
                 except Exception:
                     data = []
+        try:
+            from utils.helpers import heal_task_client_id
+        except ModuleNotFoundError:
+            from vertex.utils.helpers import heal_task_client_id
+
         name_to_idx: Dict[str, int] = {}
         if self.app:
             for i, c in enumerate(getattr(self.app, "items", []) or []):
                 n = (c.get("name") or "").strip()
                 if n and n not in name_to_idx:
                     name_to_idx[n] = i
+        clients = list(getattr(self.app, "items", []) or []) if self.app else []
+        healed = False
         # normalize
         for t in data:
             t.setdefault("id", str(uuid.uuid4()))
@@ -218,7 +225,14 @@ class TasksStore:
             t.setdefault("resume_from", "")
             if t.get("client_idx") is None and t.get("client_name"):
                 t["client_idx"] = name_to_idx.get((t.get("client_name") or "").strip())
+            if clients and heal_task_client_id(t, clients):
+                healed = True
         self.tasks = data
+        if healed:
+            try:
+                self.save()
+            except Exception:
+                LOG.exception("failed to persist healed task client_id values")
 
     def save(self) -> None:
         try:

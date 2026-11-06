@@ -23,7 +23,12 @@ try:
         display_date_for,
     )
     from vertex.utils.app_logging import get_logger
-    from vertex.utils.helpers import ensure_relation_dict, email_display_string
+    from vertex.utils.helpers import (
+        ensure_relation_dict,
+        email_display_string,
+        canonical_client_id,
+        task_belongs_to_client,
+    )
 
 except ModuleNotFoundError:
     from models.tasks_model import (
@@ -36,7 +41,12 @@ except ModuleNotFoundError:
         display_date_for,
     )
     from utils.app_logging import get_logger
-    from utils.helpers import ensure_relation_dict, email_display_string
+    from utils.helpers import (
+        ensure_relation_dict,
+        email_display_string,
+        canonical_client_id,
+        task_belongs_to_client,
+    )
 
 try:
     from vertex.ui.components.scrollframe import ScrollFrame
@@ -728,14 +738,19 @@ def init_profile_tab(
     
         import uuid
         comp_idx = _resolve_client_idx_from_client()
-        comp_name = client.get("name") or ""
-    
+        live = client
+        items = getattr(app, "items", []) or []
+        if isinstance(comp_idx, int) and 0 <= comp_idx < len(items):
+            live = items[comp_idx]
+        comp_name = (live.get("name") or "") if isinstance(live, dict) else ""
+
         # Default the Type to PAYROLL (you can change this)
         init = {
             "title": "",
             "kind": "PAYROLL",
             "client_idx": comp_idx,
             "client_name": comp_name,
+            "client_id": canonical_client_id(live),
             "is_enabled": True,
             "notify_days": 4,
             "method": "none",
@@ -807,112 +822,49 @@ def init_profile_tab(
         return _occurs_on_local(t, day)
 
     def _client_tasks_source():
-        """
-        Return tasks that belong to this client.
-        In .exe, client_idx/name can drift, so also match by client id / EIN.
-        """
-        items = getattr(app, "items", []) or []
-
+        """Return enabled tasks that belong to this client (stable client_id only)."""
+        live = client
         idx = _resolve_client_idx_from_client()
-
-        # Stable identifiers for the current client
-        cid = str(client.get("id", "") or "").strip()
-        ein = _normalize_ein_9(client.get("ein", "") or "")
-        name_key = (client.get("name") or "").strip().casefold()
-
-        # If we have a resolved idx, derive id/ein/name from the live client too (more accurate)
+        items = getattr(app, "items", []) or []
         if isinstance(idx, int) and 0 <= idx < len(items):
             live = items[idx]
-            cid = cid or str(live.get("id", "") or "").strip()
-            ein = ein or _normalize_ein_9(live.get("ein", "") or "")
-            name_key = name_key or (live.get("name") or "").strip().casefold()
-
-        out = []
 
         dash = getattr(app, "dashboard", None)
         store = getattr(dash, "store", None) if dash else None
         tasks = getattr(store, "tasks", None) if store else None
-
         if not isinstance(tasks, list):
             print("[PROFILE] _client_tasks_source: no dash/store/tasks list available")
             return []
 
+        out = []
         for t in tasks:
             if not isinstance(t, dict):
                 continue
             if not t.get("is_enabled", True):
                 continue
-
-            # Task fields (some tasks may not have all of these)
-            # Fallback to company_idx/company_name if client_idx/client_name don't exist
-            t_idx = t.get("client_idx", None)
-            if t_idx is None:
-                t_idx = t.get("company_idx", None)
-            
-            t_name = (t.get("client_name") or "").strip().casefold()
-            if not t_name:
-                t_name = (t.get("company_name") or "").strip().casefold()
-
-            t_cid = str(t.get("client_id", "") or "").strip()
-            # some people store EIN under different keys
-            t_ein = _normalize_ein_9(t.get("ein", "") or t.get("client_ein", "") or "")
-
-            match = False
-
-            # 1) match by client_id (best)
-            if cid and t_cid and t_cid == cid:
-                match = True
-
-            # 2) match by EIN (next best)
-            elif ein and t_ein and t_ein == ein:
-                match = True
-
-            # 3) match by idx if we have it
-            elif isinstance(idx, int) and isinstance(t_idx, int) and t_idx == idx:
-                match = True
-
-            # 4) match by name (fallback)
-            elif name_key and t_name and t_name == name_key:
-                match = True
-
-            if match:
+            if task_belongs_to_client(t, live):
                 out.append(t)
 
-        print(f"[PROFILE] _client_tasks_source: matched={len(out)} (idx={idx}, id={cid}, ein={ein}, name='{name_key}')")
+        print(f"[PROFILE] _client_tasks_source: matched={len(out)} id={canonical_client_id(live)!r}")
         return out
 
     def _client_tasks_all_source():
-        """Same as _client_tasks_source but includes disabled tasks. Returns list of (task, global_index)."""
-        items = getattr(app, "items", []) or []
+        """All tasks for this client including disabled. Returns list of (task, global_index)."""
+        live = client
         idx = _resolve_client_idx_from_client()
-        cid = str(client.get("id", "") or "").strip()
-        ein = _normalize_ein_9(client.get("ein", "") or "")
-        name_key = (client.get("name") or "").strip().casefold()
+        items = getattr(app, "items", []) or []
         if isinstance(idx, int) and 0 <= idx < len(items):
             live = items[idx]
-            cid = cid or str(live.get("id", "") or "").strip()
-            ein = ein or _normalize_ein_9(live.get("ein", "") or "")
-            name_key = name_key or (live.get("name") or "").strip().casefold()
-        out = []
+
         dash = getattr(app, "dashboard", None)
         store = getattr(dash, "store", None) if dash else None
         tasks = getattr(store, "tasks", None) if store else None
         if not isinstance(tasks, list):
             return []
+
+        out = []
         for i, t in enumerate(tasks):
-            if not isinstance(t, dict):
-                continue
-            t_idx = t.get("client_idx", t.get("company_idx"))
-            t_name = (t.get("client_name") or t.get("company_name") or "").strip().casefold()
-            t_cid = str(t.get("client_id", "") or "").strip()
-            t_ein = _normalize_ein_9(t.get("ein", "") or t.get("client_ein", "") or "")
-            match = (
-                (cid and t_cid and t_cid == cid) or
-                (ein and t_ein and t_ein == ein) or
-                (isinstance(idx, int) and isinstance(t_idx, int) and t_idx == idx) or
-                (name_key and t_name and t_name == name_key)
-            )
-            if match:
+            if isinstance(t, dict) and task_belongs_to_client(t, live):
                 out.append((t, i))
         return out
 
