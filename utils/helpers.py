@@ -229,6 +229,24 @@ def client_id_for_save(client_name, live_client_id, init_client_name="", init_cl
     return ""
 
 
+def resolve_client_idx_for_task(task: dict, clients: list) -> int | None:
+    """Index of the client that owns this task. Stable id first, then name. Never trusts client_idx."""
+    if not isinstance(task, dict):
+        return None
+    clients = clients or []
+    for i, c in enumerate(clients):
+        if isinstance(c, dict) and task_belongs_to_client(task, c):
+            return i
+    name = (task.get("client_name") or task.get("company_name") or "").strip().casefold()
+    if not name:
+        return None
+    hits = [
+        i for i, c in enumerate(clients)
+        if isinstance(c, dict) and (c.get("name") or "").strip().casefold() == name
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
 def normalize_logs(logs):
     """Normalize log entries to standard format."""
     out = []

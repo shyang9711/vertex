@@ -883,17 +883,14 @@ class DashboardPage:
 
     def _navigate_client(self, task):
         items = getattr(self.app, "items", []) or []
+        try:
+            from utils.helpers import resolve_client_idx_for_task
+        except ModuleNotFoundError:
+            from vertex.utils.helpers import resolve_client_idx_for_task
 
-        idx, name = self._task_client_ref(task)
+        # Stable client_id first, then unique name — never trust stale client_idx
+        idx = resolve_client_idx_for_task(task if isinstance(task, dict) else {}, items)
 
-        # If idx missing but name exists, try locate by name
-        if idx is None and name:
-            try:
-                idx = next(i for i, c in enumerate(items) if (c.get("name") or "").strip() == name)
-            except StopIteration:
-                idx = None
-
-        # If idx exists but name doesn’t match anymore, still trust idx
         if isinstance(idx, int) and 0 <= idx < len(items):
             try:
                 self.app.navigate("detail", idx, push=True)

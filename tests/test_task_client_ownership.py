@@ -17,6 +17,7 @@ def _helpers():
             task_belongs_to_client,
             heal_task_client_id,
             client_id_for_save,
+            resolve_client_idx_for_task,
         )
     except ModuleNotFoundError:
         from vertex.utils.helpers import (
@@ -24,12 +25,19 @@ def _helpers():
             task_belongs_to_client,
             heal_task_client_id,
             client_id_for_save,
+            resolve_client_idx_for_task,
         )
-    return canonical_client_id, task_belongs_to_client, heal_task_client_id, client_id_for_save
+    return (
+        canonical_client_id,
+        task_belongs_to_client,
+        heal_task_client_id,
+        client_id_for_save,
+        resolve_client_idx_for_task,
+    )
 
 
 def test_wrong_idx_correct_id_does_not_match_wrong_client():
-    canonical_client_id, task_belongs_to_client, _, _ = _helpers()
+    canonical_client_id, task_belongs_to_client, _, _, _ = _helpers()
     sk = {"name": "SK Artisan Foods LLC", "ein": "39-5072275", "id": "ein:395072275", "is_individual": False}
     genesis = {"name": "GENESIS AUTO", "ein": "26-4012846", "id": "ein:264012846", "is_individual": False}
     assert canonical_client_id(sk) == "ein:395072275"
@@ -44,7 +52,7 @@ def test_wrong_idx_correct_id_does_not_match_wrong_client():
 
 
 def test_heal_fills_client_id_from_name_not_idx():
-    _, task_belongs_to_client, heal_task_client_id, _ = _helpers()
+    _, task_belongs_to_client, heal_task_client_id, _, _ = _helpers()
     clients = [
         {"name": "Fairway Pizza Inc", "ein": "41-4196063", "id": "ein:414196063", "is_individual": False},
         {"name": "New Insight Wealth Advisors", "ein": "87-4215565", "id": "ein:874215565", "is_individual": False},
@@ -62,7 +70,7 @@ def test_heal_fills_client_id_from_name_not_idx():
 
 
 def test_heal_prefers_name_when_digit_hit_disagrees():
-    _, task_belongs_to_client, heal_task_client_id, _ = _helpers()
+    _, task_belongs_to_client, heal_task_client_id, _, _ = _helpers()
     fairway = {"name": "Fairway Pizza Inc", "ein": "41-4196063", "id": "ein:414196063", "is_individual": False}
     insight = {"name": "New Insight Wealth Advisors", "ein": "87-4215565", "id": "ein:874215565", "is_individual": False}
     clients = [fairway, insight]
@@ -90,7 +98,7 @@ def test_heal_prefers_name_when_digit_hit_disagrees():
 
 
 def test_ein_prefix_does_not_match_ssn_with_same_digits():
-    _, task_belongs_to_client, heal_task_client_id, _ = _helpers()
+    _, task_belongs_to_client, heal_task_client_id, _, _ = _helpers()
     business = {"name": "Acme LLC", "ein": "12-3456789", "id": "ein:123456789", "is_individual": False}
     person = {"name": "Jane Doe", "ssn": "123-45-6789", "id": "ssn:123456789", "is_individual": True}
     ein_task = {"client_id": "ein:123456789", "client_name": "Acme LLC"}
@@ -112,7 +120,7 @@ def test_ein_prefix_does_not_match_ssn_with_same_digits():
 
 
 def test_cleared_client_name_clears_client_id():
-    _, _, _, client_id_for_save = _helpers()
+    _, _, _, client_id_for_save, _ = _helpers()
     kept = "ein:414196063"
     assert client_id_for_save(None, "", "Fairway Pizza Inc", kept) == ""
     assert client_id_for_save("", "", "Fairway Pizza Inc", kept) == ""
@@ -126,10 +134,32 @@ def test_cleared_client_name_clears_client_id():
     assert client_id_for_save("Someone Else", "", "Fairway Pizza Inc", kept) == ""
 
 
+def test_resolve_ignores_stale_client_idx():
+    _, _, _, _, resolve_client_idx_for_task = _helpers()
+    clients = [
+        {"name": "SK Artisan Foods LLC", "ein": "39-5072275", "id": "ein:395072275", "is_individual": False},
+        {"name": "GENESIS AUTO", "ein": "26-4012846", "id": "ein:264012846", "is_individual": False},
+        {"name": "Brand New LLC", "ein": "11-2223333", "id": "ein:112223333", "is_individual": False},
+    ]
+    # Stale idx points at SK; stable id says Genesis
+    task = {
+        "client_id": "ein:264012846",
+        "client_name": "GENESIS AUTO",
+        "client_idx": 0,
+    }
+    assert resolve_client_idx_for_task(task, clients) == 1
+    # New client: only name, no id yet — unique name wins over wrong idx
+    new_task = {"client_name": "Brand New LLC", "client_idx": 0}
+    assert resolve_client_idx_for_task(new_task, clients) == 2
+    # Wrong idx alone with no id/name match → None (do not trust idx)
+    assert resolve_client_idx_for_task({"client_idx": 0}, clients) is None
+
+
 if __name__ == "__main__":
     test_wrong_idx_correct_id_does_not_match_wrong_client()
     test_heal_fills_client_id_from_name_not_idx()
     test_heal_prefers_name_when_digit_hit_disagrees()
     test_ein_prefix_does_not_match_ssn_with_same_digits()
     test_cleared_client_name_clears_client_id()
+    test_resolve_ignores_stale_client_idx()
     print("OK")
