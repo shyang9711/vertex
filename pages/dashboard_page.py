@@ -1777,18 +1777,17 @@ class DashboardPage:
         out = {}
 
         def _parse_date_local(s):
-            if not s: return None
-            s = str(s).strip()
-            try: return _dt.date.fromisoformat(s)
-            except Exception: pass
-            if len(s) == 8 and s.isdigit():
-                try: return _dt.datetime.strptime(s, "%Y%m%d").date()
-                except Exception: return None
-            return None
+            try:
+                from vertex.models.tasks_model import _parse_date
+            except ModuleNotFoundError:
+                from models.tasks_model import _parse_date
+
+            return _parse_date(s)
+
 
         def _normalize_date_str(s: str) -> str:
             d = _parse_date_local(s)
-            return d.isoformat() if d else (s or "").strip()
+            return d.isoformat() if d else ""
 
         def _month_last_day_local(y, m):
             import calendar as _cal_
@@ -1832,19 +1831,34 @@ class DashboardPage:
                 f = v_freq.get(); rec_ = {"freq": f}; due = ""
                 if f == "monthly": rec_.update(dom=int(v_dom.get()))
                 elif f == "semi-monthly": rec_.update(dom=int(v_dom.get()), dom2=int(v_dom2.get()))
-                elif f in ("biweekly","weekly"):
+                elif f in ("biweekly", "weekly"):
                     wds = (v_weekday.get() or "").strip()
-                    anc = _normalize_date_str((v_anchor.get() or "").strip())
-                    if anc:
-                        rec_.update(anchor_date=anc)              # user explicitly set it
-                    elif _original_anchor:
-                        rec_.update(anchor_date=_original_anchor) # keep original on edit
-                    # else: leave it absent for brand-new tasks with no anchor
-                    
+                    raw_anchor = (v_anchor.get() or "").strip()
+
+                    if raw_anchor:
+                        parsed_anchor = _parse_date_local(raw_anchor)
+
+                        if parsed_anchor is None:
+                            messagebox.showerror(
+                                "Validation",
+                                "Invalid anchor date. Use YYYY-MM-DD or MMDDYY."
+                            )
+                            return
+
+                        rec_["anchor_date"] = parsed_anchor.isoformat()
+
                     if wds:
                         idx = WD_NAME_TO_INT.get(wds)
+
                         if idx is not None:
-                            rec_.update(weekday=idx)
+                            rec_["weekday"] = idx
+
+                    if "anchor_date" not in rec_ and "weekday" not in rec_:
+                        messagebox.showerror(
+                            "Validation",
+                            "Select a weekday or enter an anchor date."
+                        )
+                        return
 
                 elif f == "quarterly":
                     months = [int(x) for x in v_months.get().replace(" ", "").split(",") if x]

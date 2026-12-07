@@ -27,20 +27,69 @@ SUBMISSION_METHODS = {"mail", "direct_deposit"}
 LOG = get_logger("tasks_model")
 
 def _parse_date(s: str | None) -> _dt.date | None:
-    if not s: return None
+    if isinstance(s, _dt.datetime):
+        return s.date()
+
+    if isinstance(s, _dt.date):
+        return s
+
+    if not s:
+        return None
+
     s = str(s).strip()
-    try: return _dt.date.fromisoformat(s)
-    except Exception: pass
-    if len(s) == 8 and s.isdigit():
-        try: return _dt.datetime.strptime(s, "%Y%m%d").date()
-        except Exception: return None
+
+    try:
+        if s.isdigit():
+            if len(s) == 8:
+                return _dt.datetime.strptime(s, "%Y%m%d").date()
+
+            if len(s) == 6:
+                return _dt.datetime.strptime(s, "%m%d%y").date()
+
+            return None
+
+        return _dt.date.fromisoformat(s)
+
+    except ValueError:
+        pass
+
+    for fmt in ("%m/%d/%Y", "%m/%d/%y"):
+        try:
+            return _dt.datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+
     return None
 
 def _parse_date_safe(s):
-    try:
-        return _dt.date.fromisoformat(s) if s else None
-    except Exception:
+    return _parse_date(s)
+
+def recurrence_anchor(task: Dict[str, Any]) -> _dt.date | None:
+    rec = task.get("recurrence") or {}
+
+    anchor = _parse_date(rec.get("anchor_date"))
+    start = _parse_date(task.get("start_on"))
+
+    base = anchor or start
+
+    if base is None:
         return None
+
+    weekday = rec.get("weekday")
+
+    if weekday is not None:
+        try:
+            weekday = int(weekday)
+        except (TypeError, ValueError):
+            return None
+
+        if not 0 <= weekday <= 6:
+            return None
+
+        offset = (weekday - base.weekday()) % 7
+        base += _dt.timedelta(days=offset)
+
+    return base
 
 def _month_last_day(y: int, m: int) -> int:
     return _cal.monthrange(y, m)[1]
@@ -247,34 +296,30 @@ class TasksStore:
 
     # ---------- recurrence ----------
     def occurs_on(self, task: Dict[str, Any], day: _dt.date) -> bool:
-        rec = task.get("recurrence", {"freq": "one-off"})
+        rec = task.get("recurrence") or {"freq": "one-off"}
         freq = (rec.get("freq") or "one-off").lower()
-        effective_from = _parse_date_safe(task.get("effective_from", ""))
+
+        effective_from = _parse_date(task.get("effective_from"))
+        start_on = _parse_date(task.get("start_on"))
+        end_on = _parse_date(task.get("end_on"))
+
+        # Effective date boundaries
         if effective_from and day < effective_from:
             return False
-        end_on = _parse_date_safe(task.get("end_on", ""))
+
+        if start_on and day < start_on:
+            return False
+
         if end_on and day > end_on:
             return False
 
-        s = task.get("start_on")
-        if s:
-            try:
-                start_on = _dt.date.fromisoformat(s)
-                if day < start_on:
-                    return False
-            except Exception:
-                pass
+        # Pause and resume boundaries
+        pause_from = _parse_date(task.get("pause_from"))
+        resume_from = _parse_date(task.get("resume_from"))
 
-        # ---- pause / resume window ----
-        pause_from = _parse_date_safe(task.get("pause_from", ""))
-        resume_from = _parse_date_safe(task.get("resume_from", ""))
-
-        # If currently paused, hide occurrences on/after the pause start date
         if task.get("is_paused") and pause_from and day >= pause_from:
             return False
 
-        # After resuming, permanently skip occurrences that fell in the paused window
-        # (only if we actually have a real interval: pause_from < resume_from)
         if (
             pause_from
             and resume_from
@@ -283,34 +328,51 @@ class TasksStore:
         ):
             return False
 
+        # One-off
         if freq == "one-off":
             return _parse_date(task.get("due")) == day
 
+        # Monthly
         if freq == "monthly":
-            dom = min(int(rec.get("dom", 1)), _month_last_day(day.year, day.month))
+            dom = min(
+                int(rec.get("dom", 1)),
+                _month_last_day(day.year, day.month)
+            )
             return day.day == dom
 
+        # Semi-monthly
         if freq == "semi-monthly":
-            d1 = min(int(rec.get("dom", 5)),  _month_last_day(day.year, day.month))
-            d2 = min(int(rec.get("dom2",20)), _month_last_day(day.year, day.month))
+            last_day = _month_last_day(day.year, day.month)
+
+            d1 = min(int(rec.get("dom", 5)), last_day)
+            d2 = min(int(rec.get("dom2", 20)), last_day)
+
             return day.day in (d1, d2)
 
-        if freq in ("weekly","biweekly"):
-            anchor = _parse_date(rec.get("anchor_date"))
-            wk = rec.get("weekday")
-            period = 7 if freq == "weekly" else 14
-            if wk is not None:
-                base = _parse_date(task.get("start_on")) or anchor
-                if not base or day < base or day.weekday() != int(wk): return False
-                return ((day - base).days % period) == 0
-            if not anchor: return False
-            delta = (day - anchor).days
-            return delta >= 0 and (delta % period) == 0
+        # Weekly / Biweekly
+        if freq in ("weekly", "biweekly"):
+            base = recurrence_anchor(task)
 
+            if base is None:
+                return False
+
+            period = 7 if freq == "weekly" else 14
+            delta = (day - base).days
+
+            return delta >= 0 and delta % period == 0
+
+        # Quarterly
         if freq == "quarterly":
-            months = rec.get("months") or [1,4,7,10]
-            if day.month not in months: return False
-            dom = min(int(rec.get("dom", 15)), _month_last_day(day.year, day.month))
+            months = rec.get("months") or [1, 4, 7, 10]
+
+            if day.month not in months:
+                return False
+
+            dom = min(
+                int(rec.get("dom", 15)),
+                _month_last_day(day.year, day.month)
+            )
+
             return day.day == dom
 
         return False
@@ -607,11 +669,26 @@ class TasksStore:
         nt["id"] = str(uuid.uuid4())
         nt["effective_from"] = effective_from.isoformat()
 
-        # Ensure recurrence is kept (dialog should already provide it)
-        nt.setdefault("recurrence", old.get("recurrence", {"freq": "one-off"}))
+        # Preserve recurrence independently of effective start date.
+        nt.setdefault(
+            "recurrence",
+            old.get("recurrence", {"freq": "one-off"})
+        )
 
-        # Ensure future series doesn't start before effective_from
-        nt_start = _parse_date_safe(nt.get("start_on", ""))
+        new_rec = dict(nt.get("recurrence") or {})
+        nt["recurrence"] = new_rec
+
+        new_freq = (new_rec.get("freq") or "one-off").lower()
+
+        if new_freq in ("weekly", "biweekly"):
+            cycle_anchor = recurrence_anchor(nt)
+
+            if cycle_anchor is not None:
+                new_rec["anchor_date"] = cycle_anchor.isoformat()
+
+        # Apply effective start boundary without resetting the cycle.
+        nt_start = _parse_date(nt.get("start_on"))
+
         if not nt_start or nt_start < effective_from:
             nt["start_on"] = effective_from.isoformat()
 
