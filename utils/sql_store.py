@@ -1,9 +1,12 @@
 """
 SQLCipher persistence for Vertex.
 
-JSON files are a one-time import source. After File → Migrate to SQL
-(or after leftover JSON is copied into an existing database), those JSON
-files are removed. Load/save then use only the encrypted database.
+All normal application data operations require
+an encrypted SQLCipher database.
+
+Legacy JSON migration and automatic retirement
+are temporarily disabled pending verified
+transactional migration support.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ try:
         set_session_key,
         try_unlock_from_keyring,
         verify_open,
+        sqlite_file_uri,
     )
 except ModuleNotFoundError:
     from utils.app_logging import get_logger
@@ -44,6 +48,7 @@ except ModuleNotFoundError:
         set_session_key,
         try_unlock_from_keyring,
         verify_open,
+        sqlite_file_uri,
     )
 
 LOG = get_logger("sql_store")
@@ -76,73 +81,325 @@ def db_path() -> Path:
 
 
 def sql_db_ready() -> bool:
-    """True when vertex.db exists, can be unlocked, and has a readable schema."""
+
     global _READY_CACHE
-    if _READY_CACHE is True:
-        return True
-    path = db_path()
+
+    _READY_CACHE = False
+
     try:
-        if not path.exists() or path.stat().st_size < 64:
+
+        path = db_path()
+
+        if not path.is_file():
             return False
-        if not is_plaintext_sqlite(path) and not current_key():
-            try_unlock_from_keyring(path)
-            if not current_key():
-                return False
+
+        if path.stat().st_size < 64:
+            return False
+
+        if is_plaintext_sqlite(path):
+            return False
+
+        key = current_key()
+
+        if not key:
+            return False
+
         with _connect() as conn:
+
             row = conn.execute(
-                "SELECT value FROM meta WHERE key = 'schema_version'"
+                """
+                SELECT value
+                FROM meta
+                WHERE key = 'schema_version'
+                """
             ).fetchone()
-            if row is not None:
-                _READY_CACHE = True
-                return True
-            return False
+
+            if row is None:
+                return False
+
+            if int(row[0]) != SCHEMA_VERSION:
+                return False
+
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    """
+                    SELECT name
+                    FROM sqlite_master
+                    WHERE type = 'table'
+                    """
+                ).fetchall()
+            }
+
+            required_tables = {
+                "meta",
+                "clients",
+                "account_managers",
+                "tasks",
+                "monthly_state",
+                "json_files",
+            }
+
+            if not required_tables.issubset(tables):
+                return False
+
+        _READY_CACHE = True
+
+        return True
+
     except Exception:
+
+        _READY_CACHE = False
+
         return False
 
 
-def _require_key(path: Path, *, creating: bool) -> str | None:
-    key = current_key()
-    if key:
-        return key
-    if creating and not path.exists():
-        raise DatabaseLockedError("Set a database password before creating vertex.db.")
+def _require_key(path: Path, *, creating: bool) -> str:
+    path = Path(path)
+
     if path.exists() and is_plaintext_sqlite(path):
-        return None
-    try_unlock_from_keyring(path if path.exists() else None)
+        raise DatabaseLockedError(
+            "Plaintext databases are prohibited. "
+            "Complete database encryption before continuing."
+        )
+
     key = current_key()
+
     if key:
         return key
-    raise DatabaseLockedError("Encrypted database is locked. Open Vertex and enter the password.")
+
+    if creating and not path.exists():
+        raise DatabaseLockedError(
+            "Set a database password before creating vertex.db."
+        )
+
+    if path.exists():
+        try_unlock_from_keyring(path)
+        key = current_key()
+
+        if key:
+            return key
+
+    raise DatabaseLockedError(
+        "The encrypted database is locked."
+    )
 
 
 @contextmanager
-def _connect(*, create: bool = False) -> Iterator[Any]:
+def _connect(
+    *,
+    create: bool = False,
+) -> Iterator[Any]:
+
     path = db_path()
+
     if create:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    elif not path.exists():
-        raise FileNotFoundError(str(path))
-    key = _require_key(path, creating=create)
+        path.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+    elif not path.is_file():
+        raise FileNotFoundError(
+            "The encrypted Vertex database is missing."
+        )
+
+    key = _require_key(
+        path,
+        creating=create,
+    )
+
     sqlite = get_sqlite()
-    conn = sqlite.connect(str(path), timeout=30.0)
+
+    mode = "rwc" if create else "rw"
+
+    conn = sqlite.connect(
+        sqlite_file_uri(path, mode=mode),
+        uri=True,
+        timeout=30.0,
+    )
+
     try:
-        if key:
-            apply_key(conn, key)
-        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        apply_key(conn, key)
+
+        cipher_info = conn.execute(
+            "PRAGMA cipher_version"
+        ).fetchone()
+
+        if not cipher_info or not cipher_info[0]:
+            raise RuntimeError(
+                "SQLCipher encryption is unavailable."
+            )
+
+        conn.execute(
+            "SELECT count(*) FROM sqlite_master"
+        ).fetchone()
+
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA journal_mode = DELETE")
         conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA secure_delete = ON")
+
         yield conn
+
         conn.commit()
+
     except Exception:
         try:
             conn.rollback()
         except Exception:
             pass
+
         raise
+
     finally:
         conn.close()
 
+@contextmanager
+def import_transaction() -> Iterator[Any]:
+    """
+    Perform an atomic import using one SQLCipher connection.
+
+    All database reads and writes during the import must use
+    this connection.
+
+    _connect() handles commit, rollback and connection cleanup.
+    """
+
+    with _connect() as conn:
+
+        conn.execute("BEGIN IMMEDIATE")
+
+        yield conn
+
+def read_import_snapshot(conn: Any) -> dict:
+    """
+    Read all importable SQL data using the active transaction.
+    """
+
+    monthly_row = conn.execute(
+        """
+        SELECT payload
+        FROM monthly_state
+        WHERE id = 1
+        """
+    ).fetchone()
+
+    monthly_state = (
+        _loads(monthly_row[0])
+        if monthly_row
+        else {}
+    )
+
+    if not isinstance(monthly_state, dict):
+        raise RuntimeError(
+            "Invalid monthly state in database."
+        )
+
+    match_rule_rows = conn.execute(
+        """
+        SELECT name, payload
+        FROM json_files
+        WHERE kind = ?
+        ORDER BY name
+        """,
+        ("match_rules",),
+    ).fetchall()
+
+    match_rules = {
+        str(name): _loads(payload)
+        for name, payload in match_rule_rows
+    }
+
+    return {
+        "clients": _load_list(
+            conn, "clients"
+        ),
+        "account_managers": _load_list(
+            conn, "account_managers"
+        ),
+        "tasks": _load_list(
+            conn, "tasks"
+        ),
+        "monthly_state": monthly_state,
+        "match_rules": match_rules,
+    }
+
+
+def write_import_snapshot(
+    conn: Any,
+    snapshot: dict,
+    changed_sections: set[str],
+) -> None:
+    """
+    Write imported records using the existing transaction.
+
+    This function never commits, opens another connection,
+    or creates additional backups.
+    """
+
+    if "clients" in changed_sections:
+
+        _replace_list(
+            conn,
+            "clients",
+            "client_id",
+            snapshot["clients"],
+        )
+
+    if "account_managers" in changed_sections:
+
+        _replace_list(
+            conn,
+            "account_managers",
+            "manager_id",
+            snapshot["account_managers"],
+        )
+
+    if "tasks" in changed_sections:
+
+        _replace_list(
+            conn,
+            "tasks",
+            "task_id",
+            snapshot["tasks"],
+        )
+
+    if "monthly_state" in changed_sections:
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO monthly_state
+                (id, payload)
+            VALUES (1, ?)
+            """,
+            (
+                _dumps(
+                    snapshot["monthly_state"]
+                ),
+            ),
+        )
+
+    if "match_rules" in changed_sections:
+
+        for filename, contents in (
+            snapshot["match_rules"].items()
+        ):
+
+            conn.execute(
+                """
+                INSERT INTO json_files
+                    (kind, name, payload)
+                VALUES (?, ?, ?)
+                ON CONFLICT(kind, name) DO NOTHING
+                """,
+                (
+                    "match_rules",
+                    filename,
+                    _dumps(contents),
+                ),
+            )
 
 def _init_schema(conn: Any) -> None:
     conn.executescript(
@@ -184,36 +441,105 @@ def _dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str)
 
 
-def _loads(text: str, default: Any = None) -> Any:
+def _loads(
+    text: str,
+    default: Any = None,
+) -> Any:
+
     try:
         return json.loads(text)
-    except Exception:
-        return default
+
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError(
+            "Invalid stored database payload."
+        ) from exc
 
 
-def _replace_list(conn: Any, table: str, id_field: str, rows: list) -> int:
-    if table not in _LIST_TABLES or _LIST_TABLES[table] != id_field:
-        raise ValueError(f"unsupported table {table}")
-    conn.execute(f"DELETE FROM {table}")
-    count = 0
-    for i, obj in enumerate(rows or []):
-        if not isinstance(obj, dict):
-            continue
-        conn.execute(
-            f"INSERT INTO {table} (sort_idx, {id_field}, payload) VALUES (?, ?, ?)",
-            (i, str(obj.get("id") or ""), _dumps(obj)),
+def _replace_list(
+    conn: Any,
+    table: str,
+    id_field: str,
+    rows: list,
+) -> int:
+
+    if (
+        table not in _LIST_TABLES
+        or _LIST_TABLES[table] != id_field
+    ):
+        raise ValueError(
+            "Unsupported database table."
         )
-        count += 1
-    return count
+
+    if not isinstance(rows, list):
+        raise TypeError(
+            "Database records must be a list."
+        )
+
+    prepared = []
+
+    # Validate all records before deleting existing data.
+    for i, obj in enumerate(rows):
+
+        if not isinstance(obj, dict):
+            raise ValueError(
+                f"Invalid record at index {i}."
+            )
+
+        prepared.append(
+            (
+                i,
+                str(obj.get("id") or ""),
+                _dumps(obj),
+            )
+        )
+
+    conn.execute(
+        f"DELETE FROM {table}"
+    )
+
+    conn.executemany(
+        f"""
+        INSERT INTO {table}
+            (sort_idx, {id_field}, payload)
+        VALUES (?, ?, ?)
+        """,
+        prepared,
+    )
+
+    return len(prepared)
 
 
-def _load_list(conn: Any, table: str) -> list:
-    rows = conn.execute(f"SELECT payload FROM {table} ORDER BY sort_idx").fetchall()
+def _load_list(
+    conn: Any,
+    table: str,
+) -> list:
+
+    if table not in _LIST_TABLES:
+        raise ValueError(
+            "Unsupported database table."
+        )
+
+    rows = conn.execute(
+        f"""
+        SELECT payload
+        FROM {table}
+        ORDER BY sort_idx
+        """
+    ).fetchall()
+
     out = []
+
     for (payload,) in rows:
+
         obj = _loads(payload)
-        if isinstance(obj, dict):
-            out.append(obj)
+
+        if not isinstance(obj, dict):
+            raise RuntimeError(
+                "Invalid record in database table."
+            )
+
+        out.append(obj)
+
     return out
 
 
@@ -224,8 +550,7 @@ def load_clients_payloads() -> list:
 
 def save_clients_payloads(clients: list) -> None:
     backup_db()
-    with _connect(create=True) as conn:
-        _init_schema(conn)
+    with _connect() as conn:
         _replace_list(conn, "clients", "client_id", clients)
 
 
@@ -236,8 +561,7 @@ def load_account_managers_payloads() -> list:
 
 def save_account_managers_payloads(managers: list) -> None:
     backup_db()
-    with _connect(create=True) as conn:
-        _init_schema(conn)
+    with _connect() as conn:
         _replace_list(conn, "account_managers", "manager_id", managers)
 
 
@@ -248,27 +572,51 @@ def load_tasks_payloads() -> list:
 
 def save_tasks_payloads(tasks: list) -> None:
     backup_db()
-    with _connect(create=True) as conn:
-        _init_schema(conn)
+    with _connect() as conn:
         _replace_list(conn, "tasks", "task_id", tasks)
 
 
 def load_monthly_state_payload() -> dict:
     with _connect() as conn:
-        row = conn.execute("SELECT payload FROM monthly_state WHERE id = 1").fetchone()
-    if not row:
+        row = conn.execute(
+            """
+            SELECT payload
+            FROM monthly_state
+            WHERE id = 1
+            """
+        ).fetchone()
+
+    if row is None:
         return {}
-    data = _loads(row[0], default={})
-    return data if isinstance(data, dict) else {}
+
+    data = _loads(row[0])
+
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            "Invalid monthly state in encrypted database."
+        )
+
+    return data
 
 
 def save_monthly_state_payload(blob: dict) -> None:
+    if not isinstance(blob, dict):
+        raise TypeError(
+            "Monthly state must be a dictionary."
+        )
+
+    payload = _dumps(blob)
+
     backup_db()
-    with _connect(create=True) as conn:
-        _init_schema(conn)
+
+    with _connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO monthly_state (id, payload) VALUES (1, ?)",
-            (_dumps(blob if isinstance(blob, dict) else {}),),
+            """
+            INSERT OR REPLACE INTO monthly_state
+                (id, payload)
+            VALUES (1, ?)
+            """,
+            (payload,),
         )
 
 
@@ -284,16 +632,16 @@ def load_json_file(kind: str, name: str) -> Any | None:
 
 
 def save_json_file(kind: str, name: str, obj: Any) -> None:
+    payload = _dumps(obj)
     backup_db()
-    with _connect(create=True) as conn:
-        _init_schema(conn)
+    with _connect() as conn:
         conn.execute(
             """
             INSERT INTO json_files (kind, name, payload)
             VALUES (?, ?, ?)
             ON CONFLICT(kind, name) DO UPDATE SET payload = excluded.payload
             """,
-            (kind, name, _dumps(obj)),
+            (kind, name, payload),
         )
 
 
@@ -310,18 +658,34 @@ def load_json_files(kind: str) -> dict[str, Any]:
 
 
 def save_json_files(kind: str, files: dict[str, Any]) -> int:
-    backup_db()
-    with _connect(create=True) as conn:
-        _init_schema(conn)
-        conn.execute("DELETE FROM json_files WHERE kind = ?", (kind,))
-        n = 0
-        for name, obj in (files or {}).items():
-            conn.execute(
-                "INSERT INTO json_files (kind, name, payload) VALUES (?, ?, ?)",
-                (kind, str(name), _dumps(obj)),
+    if not isinstance(files, dict):
+        raise TypeError(
+            "Files must be a dictionary."
+        )
+
+    prepared = []
+
+    for name, obj in files.items():
+
+        if not isinstance(name, str) or not name:
+            raise ValueError(
+                "Invalid stored filename."
             )
-            n += 1
-        return n
+
+        prepared.append(
+            (kind, name, _dumps(obj))
+        )
+    backup_db()
+    with _connect() as conn:
+        
+        conn.execute("DELETE FROM json_files WHERE kind = ?", (kind,))
+        conn.executemany(
+            """
+            INSERT INTO json_files (kind, name, payload) VALUES (?, ?, ?)
+            """,
+            prepared,
+        )
+        return len(prepared)
 
 
 def json_file_exists(kind: str, name: str) -> bool:
@@ -333,72 +697,244 @@ def json_file_exists(kind: str, name: str) -> bool:
     return row is not None
 
 
-def backup_db(*, keep: int | None = None, force: bool = False) -> Path | None:
-    """
-    Snapshot vertex.db into data/backups/vertex_YYYYMMDD_HHMMSS.db and keep
-    the newest ``keep`` copies (same 7-copy policy as JSON). The snapshot is
-    encrypted with the same SQLCipher key as the live database.
-    """
+def backup_db(
+    *,
+    keep: int | None = None,
+    force: bool = False,
+    protected: bool = False,
+) -> Path | None:
+
+    import os
+    import uuid
+
     global _LAST_BACKUP_MONO
+
     if _SKIP_DB_BACKUP and not force:
         return None
+
     now = time.monotonic()
-    if not force and (now - _LAST_BACKUP_MONO) < _BACKUP_DEBOUNCE_SEC:
+
+    if (
+        not force
+        and (now - _LAST_BACKUP_MONO)
+        < _BACKUP_DEBOUNCE_SEC
+    ):
         return None
+
     path = db_path()
+    temp_path = None
+
     try:
-        if not path.exists() or path.stat().st_size == 0:
+
+        if not path.exists():
+            if force:
+                raise FileNotFoundError(
+                    "Database does not exist."
+                )
             return None
-        key = current_key()
-        if not key and not is_plaintext_sqlite(path):
-            try_unlock_from_keyring(path)
-            key = current_key()
-        keep_n = int(keep if keep is not None else getattr(_io(), "BACKUP_KEEP", BACKUP_KEEP) or BACKUP_KEEP)
+
+        if not path.is_file() or path.stat().st_size < 64:
+            raise RuntimeError(
+                "Invalid source database."
+            )
+
+        if is_plaintext_sqlite(path):
+            raise DatabaseLockedError(
+                "Plaintext database backups are prohibited."
+            )
+
+        key = _require_key(
+            path,
+            creating=False,
+        )
+
+        if not verify_open(path, key):
+            raise DatabaseLockedError(
+                "Cannot verify the source database."
+            )
+
+        keep_n = max(
+            1,
+            int(
+                keep if keep is not None else
+                getattr(_io(), "BACKUP_KEEP", BACKUP_KEEP)
+            ),
+        )
+
         backups_dir = path.parent / "backups"
-        backups_dir.mkdir(parents=True, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        dest = backups_dir / f"vertex_{ts}.db"
-        n = 1
-        while dest.exists():
-            dest = backups_dir / f"vertex_{ts}_{n}.db"
-            n += 1
+
+        backups_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        ts = datetime.now().strftime(
+            "%Y%m%d_%H%M%S_%f"
+        )
+
+        if protected:
+            protected_dir = backups_dir / "protected"
+
+            protected_dir.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            dest = protected_dir / f"pre_import_{ts}.db"
+
+        else:
+            dest = backups_dir / f"vertex_{ts}.db"
+
+        temp_path = backups_dir / (
+            f".vertex_{uuid.uuid4().hex}.tmp"
+        )
+
         sqlite = get_sqlite()
-        src = sqlite.connect(str(path), timeout=30.0)
+
+        src = sqlite.connect(
+            sqlite_file_uri(path, mode="ro"),
+            uri=True,
+            timeout=30.0,
+        )
+
         try:
-            if key:
-                apply_key(src, key)
-            dst = sqlite.connect(str(dest), timeout=30.0)
+            apply_key(src, key)
+
+            src.execute(
+                "SELECT count(*) FROM sqlite_master"
+            ).fetchone()
+
+            src.execute("PRAGMA temp_store = MEMORY")
+
+            dst = sqlite.connect(
+                sqlite_file_uri(temp_path, mode="rwc"),
+                uri=True,
+                timeout=30.0,
+            )
+
             try:
-                if key:
-                    apply_key(dst, key)
+                apply_key(dst, key)
+
+                cipher = dst.execute(
+                    "PRAGMA cipher_version"
+                ).fetchone()
+
+                if not cipher or not cipher[0]:
+                    raise RuntimeError(
+                        "SQLCipher is unavailable."
+                    )
+
+                dst.execute(
+                    "PRAGMA temp_store = MEMORY"
+                )
+
                 src.backup(dst)
                 dst.commit()
+
             finally:
                 dst.close()
+
         finally:
             src.close()
-        if key and is_plaintext_sqlite(dest):
-            try:
-                dest.unlink()
-            except Exception:
-                pass
-            raise RuntimeError("SQL backup was not encrypted")
-        _LAST_BACKUP_MONO = now
-        existing = sorted(
-            backups_dir.glob("vertex_*.db"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+
+        if not temp_path.is_file():
+            raise RuntimeError(
+                "Backup was not created."
+            )
+
+        if is_plaintext_sqlite(temp_path):
+            raise RuntimeError(
+                "Backup encryption verification failed."
+            )
+
+        if not verify_open(temp_path, key):
+            raise RuntimeError(
+                "Encrypted backup cannot be reopened."
+            )
+
+        # Verify structural integrity before publishing.
+        check = sqlite.connect(
+            sqlite_file_uri(temp_path, mode="ro"),
+            uri=True,
+            timeout=30.0,
         )
-        for old in existing[keep_n:]:
-            try:
-                old.unlink()
-            except Exception:
-                pass
-        LOG.info("SQL backup: %s", dest)
+
+        try:
+            apply_key(check, key)
+
+            rows = check.execute(
+                "PRAGMA integrity_check"
+            ).fetchall()
+
+            if rows != [("ok",)]:
+                raise RuntimeError(
+                    "Backup integrity verification failed."
+                )
+
+        finally:
+            check.close()
+
+        with temp_path.open("r+b") as f:
+            os.fsync(f.fileno())
+
+        os.replace(temp_path, dest)
+
+        _LAST_BACKUP_MONO = time.monotonic()
+
+        if not protected:
+
+            existing = sorted(
+                backups_dir.glob("vertex_*.db"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+
+            for old in existing[keep_n:]:
+                try:
+                    old.unlink()
+
+                except OSError:
+                    LOG.warning(
+                        "Could not remove an expired backup."
+                    )
+
+        LOG.info(
+            "Verified encrypted database backup created."
+        )
+
         return dest
-    except Exception as e:
-        LOG.warning("SQL backup failed: %s", e)
+
+    except Exception as exc:
+
+        LOG.error(
+            "Database backup failed: %s",
+            type(exc).__name__,
+        )
+
+        if force:
+            raise
+
         return None
+
+    finally:
+
+        if temp_path is not None:
+
+            for suffix in (
+                "",
+                "-journal",
+                "-wal",
+                "-shm",
+            ):
+                try:
+                    Path(
+                        str(temp_path) + suffix
+                    ).unlink(missing_ok=True)
+
+                except OSError:
+                    LOG.warning(
+                        "Could not remove temporary backup artifact."
+                    )
 
 
 def purge_plaintext_backups() -> int:
@@ -419,35 +955,105 @@ def purge_plaintext_backups() -> int:
 
 
 def change_db_password(old: str, new: str) -> None:
-    """Re-key the live database. `old` must open it; `new` becomes the session key."""
     global _READY_CACHE
+
     path = db_path()
-    if not path.exists():
+
+    if not path.is_file():
         raise FileNotFoundError(str(path))
+
     if not verify_open(path, old):
-        raise RuntimeError("Current password is incorrect.")
+        raise PermissionError(
+            "Current database password is incorrect."
+        )
+
+    if not isinstance(new, str) or len(new) < 8:
+        raise ValueError(
+            "New password must contain at least 8 characters."
+        )
+
+    if old == new:
+        raise ValueError(
+            "The new password must be different."
+        )
+
+    # Establish a verified session before creating a backup.
+    set_session_key(old)
+
+    pre_backup = backup_db(force=True)
+
+    if pre_backup is None:
+        raise RuntimeError(
+            "Could not create the pre-change backup."
+        )
+
     sqlite = get_sqlite()
-    conn = sqlite.connect(str(path), timeout=30.0)
+
+    conn = sqlite.connect(
+        sqlite_file_uri(path, mode="rw"),
+        uri=True,
+        timeout=30.0,
+    )
+
     try:
         apply_key(conn, old)
+
+        conn.execute(
+            "SELECT count(*) FROM sqlite_master"
+        ).fetchone()
+
         apply_rekey(conn, new)
-        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+
         conn.commit()
+
     finally:
         conn.close()
-    set_session_key(new)
-    _READY_CACHE = None
+
+    _READY_CACHE = False
+
     if not verify_open(path, new):
-        raise RuntimeError("Password was changed but the database could not be reopened.")
-    backups_dir = path.parent / "backups"
-    if backups_dir.is_dir():
-        for old_bak in backups_dir.glob("vertex_*.db"):
-            try:
-                old_bak.unlink()
-            except Exception:
-                pass
-    backup_db(force=True)
-    LOG.info("Database password changed")
+
+        if verify_open(path, old):
+            set_session_key(old)
+        else:
+            set_session_key(None)
+
+        raise RuntimeError(
+            "Database password change could not be verified. "
+            "The pre-change backup has been preserved."
+        )
+
+    set_session_key(new)
+
+    if not sql_db_ready():
+        raise RuntimeError(
+            "The database password changed, but the "
+            "database schema could not be verified."
+        )
+
+    try:
+        post_backup = backup_db(force=True)
+
+        if post_backup is None:
+            raise RuntimeError(
+                "Post-change backup was not created."
+            )
+
+    except Exception:
+        LOG.error(
+            "Database password changed, but the "
+            "post-change backup failed."
+        )
+
+        raise RuntimeError(
+            "The database password was changed successfully, "
+            "but a new backup could not be created. "
+            "Use the new password when reopening Vertex."
+        )
+
+    LOG.info(
+        "Database password changed and new backup verified."
+    )
 
 
 @contextmanager
@@ -550,100 +1156,27 @@ def _json_still_needed() -> bool:
 
 
 def _retire_json_if_safe() -> None:
-    if _json_still_needed():
-        return
-    try:
-        stats = _io().retire_json_artifacts()
-        if stats.get("removed"):
-            LOG.info("Retired JSON artifacts: %s", stats)
-    except Exception:
-        LOG.exception("JSON retire failed")
+    """
+    Automatic legacy data deletion is disabled.
+
+    Preserve legacy files until migration has been
+    completed and independently verified.
+    """
+    return
 
 
 def migrate_missing_json_to_sql() -> dict:
     """
-    On startup: for each store, copy JSON → SQL only when the JSON file exists
-    and that store has no SQL data yet. Never overwrites a store that already
-    has SQL rows. After a successful copy, JSON files are removed.
+    Automatic legacy migration is temporarily disabled.
     """
-    global _MISSING_JSON_MIGRATED, _MISSING_JSON_MIGRATING
-    empty = {
+
+    return {
         "clients": 0,
         "account_managers": 0,
         "tasks": 0,
         "monthly_state": 0,
         "match_rules": 0,
     }
-    if _MISSING_JSON_MIGRATED or _MISSING_JSON_MIGRATING:
-        return empty
-    _MISSING_JSON_MIGRATING = True
-    try:
-        path = db_path()
-        if not path.exists() or path.stat().st_size < 64:
-            return empty
-        if not current_key() and not is_plaintext_sqlite(path):
-            try_unlock_from_keyring(path)
-            if not current_key():
-                return empty
-
-        io = _io()
-        need_clients = not sql_has_list("clients") and _json_file_present(io.DATA_FILE)
-        need_ams = not sql_has_list("account_managers") and _json_file_present(io.ACCOUNT_MANAGERS_FILE)
-        need_tasks = not sql_has_list("tasks") and _json_file_present(io.TASKS_FILE)
-        need_monthly = not sql_has_monthly_state() and _json_file_present(io.MONTHLY_STATE_FILE)
-        need_rules = not sql_has_any_match_rules() and io.MATCH_RULES_DIR.exists()
-
-        if not (need_clients or need_ams or need_tasks or need_monthly or need_rules):
-            _MISSING_JSON_MIGRATED = True
-            _retire_json_if_safe()
-            return empty
-
-        clients_json = io._read_json_file(io.DATA_FILE, []) if need_clients else None
-        ams_json = io._read_json_file(io.ACCOUNT_MANAGERS_FILE, []) if need_ams else None
-        tasks_json = io._read_json_file(io.TASKS_FILE, []) if need_tasks else None
-        monthly_json = io._read_json_file(io.MONTHLY_STATE_FILE, {}) if need_monthly else None
-        rule_files: dict[str, Any] = {}
-        if need_rules:
-            for p in io.MATCH_RULES_DIR.glob("*.json"):
-                rule_files[p.name] = io._read_json_file(p, {})
-
-        need_clients = isinstance(clients_json, list) and len(clients_json) > 0
-        need_ams = isinstance(ams_json, list) and len(ams_json) > 0
-        need_tasks = isinstance(tasks_json, list) and len(tasks_json) > 0
-        need_monthly = isinstance(monthly_json, dict) and len(monthly_json) > 0
-        need_rules = bool(rule_files)
-
-        if not (need_clients or need_ams or need_tasks or need_monthly or need_rules):
-            _MISSING_JSON_MIGRATED = True
-            _retire_json_if_safe()
-            return empty
-
-        ensure_schema()
-        stats = dict(empty)
-        with _no_db_backup():
-            if need_clients:
-                save_clients_payloads(clients_json)
-                stats["clients"] = len(clients_json)
-            if need_ams:
-                save_account_managers_payloads(ams_json)
-                stats["account_managers"] = len(ams_json)
-            if need_tasks:
-                save_tasks_payloads(tasks_json)
-                stats["tasks"] = len(tasks_json)
-            if need_monthly:
-                save_monthly_state_payload(monthly_json)
-                stats["monthly_state"] = 1
-            if need_rules:
-                for name, obj in rule_files.items():
-                    save_json_file("match_rules", name, obj)
-                stats["match_rules"] = len(rule_files)
-        backup_db(force=True)
-        LOG.info("Startup JSON→SQL migrate (missing stores only): %s", stats)
-        _MISSING_JSON_MIGRATED = True
-        _retire_json_if_safe()
-        return stats
-    finally:
-        _MISSING_JSON_MIGRATING = False
 
 
 def migrate_json_to_sql(
@@ -654,99 +1187,11 @@ def migrate_json_to_sql(
     overwrite: bool = False,
 ) -> dict:
     """
-    Copy current JSON (and optional in-memory lists) into an encrypted vertex.db.
-    JSON files are removed after a successful copy.
+    Legacy migration is temporarily disabled until
+    verified transactional migration is implemented.
     """
-    if not current_key():
-        try_unlock_from_keyring(db_path() if db_path().exists() else None)
-    if not current_key():
-        raise DatabaseLockedError("Set a database password before migrating.")
 
-    io = _io()
-    existed = sql_db_ready()
-    if existed and not overwrite:
-        raise FileExistsError(str(db_path()))
-    if existed:
-        backup_db(force=True)
-
-    if clients is None:
-        raw = io._read_json_file(io.DATA_FILE, [])
-        clients = raw if isinstance(raw, list) else []
-    if account_managers is None:
-        raw = io._read_json_file(io.ACCOUNT_MANAGERS_FILE, [])
-        account_managers = raw if isinstance(raw, list) else []
-    if tasks is None:
-        raw = io._read_json_file(io.TASKS_FILE, [])
-        tasks = raw if isinstance(raw, list) else []
-
-    if existed:
-        monthly = load_monthly_state_payload()
-        match_rules = load_json_files("match_rules")
-        if not monthly:
-            raw = io._read_json_file(io.MONTHLY_STATE_FILE, {})
-            monthly = raw if isinstance(raw, dict) else {}
-        if not match_rules and io.MATCH_RULES_DIR.exists():
-            match_rules = {
-                p.name: io._read_json_file(p, {})
-                for p in io.MATCH_RULES_DIR.glob("*.json")
-            }
-    else:
-        raw = io._read_json_file(io.MONTHLY_STATE_FILE, {})
-        monthly = raw if isinstance(raw, dict) else {}
-        match_rules = {}
-        if io.MATCH_RULES_DIR.exists():
-            match_rules = {
-                p.name: io._read_json_file(p, {})
-                for p in io.MATCH_RULES_DIR.glob("*.json")
-            }
-
-    now = datetime.now().isoformat(timespec="seconds")
-    with _connect(create=True) as conn:
-        _init_schema(conn)
-        n_clients = _replace_list(conn, "clients", "client_id", clients)
-        n_ams = _replace_list(conn, "account_managers", "manager_id", account_managers)
-        n_tasks = _replace_list(conn, "tasks", "task_id", tasks)
-        conn.execute(
-            "INSERT OR REPLACE INTO monthly_state (id, payload) VALUES (1, ?)",
-            (_dumps(monthly if isinstance(monthly, dict) else {}),),
-        )
-        conn.execute("DELETE FROM json_files WHERE kind = ?", ("match_rules",))
-        n_rules = 0
-        for name, obj in (match_rules or {}).items():
-            conn.execute(
-                "INSERT INTO json_files (kind, name, payload) VALUES (?, ?, ?)",
-                ("match_rules", str(name), _dumps(obj)),
-            )
-            n_rules += 1
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            ("schema_version", str(SCHEMA_VERSION)),
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            ("migrated_at", now),
-        )
-
-    global _READY_CACHE
-    _READY_CACHE = True
-    stats = {
-        "db_path": str(db_path()),
-        "clients": n_clients,
-        "account_managers": n_ams,
-        "tasks": n_tasks,
-        "monthly_state": 1 if monthly else 0,
-        "match_rules": n_rules,
-        "overwritten": existed,
-        "migrated_at": now,
-    }
-    LOG.info("Migrated JSON to SQL: %s", stats)
-    backup_db(force=True)
-    try:
-        retired = io.retire_json_artifacts()
-        if retired.get("removed"):
-            LOG.info("Retired JSON artifacts: %s", retired)
-        stats["json_retired"] = len(retired.get("removed") or [])
-    except Exception:
-        LOG.exception("JSON retire failed")
-        stats["json_retired"] = 0
-    return stats
+    raise PermissionError(
+        "Legacy database migration is temporarily disabled "
+        "pending verified transactional migration support."
+    )

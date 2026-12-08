@@ -62,6 +62,71 @@ def _center(win: tk.Toplevel, parent) -> None:
     except Exception:
         pass
 
+def verify_sensitive_operation(
+    parent,
+    *,
+    operation: str = "Export data",
+) -> bool:
+    from tkinter import simpledialog
+
+    try:
+        path = _db_path()
+
+        if not path.is_file():
+            messagebox.showerror(
+                operation,
+                "An encrypted database is required.",
+                parent=parent,
+            )
+            return False
+
+        if is_plaintext_sqlite(path):
+            messagebox.showerror(
+                operation,
+                "Unencrypted databases are not permitted.",
+                parent=parent,
+            )
+            return False
+
+    except Exception:
+        messagebox.showerror(
+            operation,
+            "Unable to verify database security.",
+            parent=parent,
+        )
+        return False
+
+    for attempt in range(3):
+        password = simpledialog.askstring(
+            operation,
+            "Enter your current database password:",
+            show="*",
+            parent=parent,
+        )
+
+        if password is None:
+            return False
+
+        try:
+            verified = bool(verify_open(path, password))
+        except Exception:
+            verified = False
+        finally:
+            del password
+
+        if verified:
+            return True
+
+        remaining = 2 - attempt
+
+        messagebox.showerror(
+            operation,
+            f"Incorrect password.\n"
+            f"Remaining attempts: {remaining}",
+            parent=parent,
+        )
+
+    return False
 
 class _PasswordDialog(tk.Toplevel):
     def __init__(
@@ -111,7 +176,7 @@ class _PasswordDialog(tk.Toplevel):
             self._pw2.grid(row=row, column=1, sticky="ew", pady=4)
             row += 1
 
-        self._remember = tk.BooleanVar(value=True)
+        self._remember = tk.BooleanVar(value=False)
         ttk.Checkbutton(
             frm,
             text="Remember password on this PC",
@@ -208,73 +273,205 @@ def _purge_plaintext_leftovers() -> None:
 
 def unlock_or_encrypt_database(parent) -> bool:
     """
-    Make sure vertex.db can be opened this session.
+    Require a valid encrypted database before starting Vertex.
 
-    - No database yet: OK (JSON until File → Migrate to SQL).
-    - Plaintext SQLite: prompt for a new password and encrypt in place.
-    - Encrypted SQLite: use the credential locker, else prompt.
+    Missing database:
+        Create a new encrypted database if no legacy data exists.
+
+    Plaintext database:
+        Require encryption before proceeding.
+
+    Existing encrypted database:
+        Verify the password and database schema.
+
+    Corrupted or unavailable database:
+        Stop startup.
     """
-    try:
-        path = _db_path()
-    except Exception:
-        return True
-    try:
-        if not path.exists() or path.stat().st_size < 64:
-            return True
-    except Exception:
-        return True
 
     try:
-        from sqlcipher3 import dbapi2 as _unused  # noqa: F401
-    except Exception as e:
+        from vertex.utils import sql_store
+        from vertex.utils import io
+    except ModuleNotFoundError:
+        from utils import sql_store
+        from utils import io
+
+    try:
+        from sqlcipher3 import dbapi2 as sqlite
+    except Exception:
         messagebox.showerror(
-            "Encrypted database",
-            "Vertex needs the sqlcipher3 package to open the database.\n\n"
-            f"{e}",
+            "Database Security",
+            "SQLCipher is required to run Vertex.",
             parent=parent,
         )
         return False
 
-    if is_plaintext_sqlite(path):
-        result = prompt_set_password(
-            parent,
-            "vertex.db is not encrypted. Set a password to encrypt it.\n\n"
-            "JSON copies of client data will be removed after they are stored "
-            "in the encrypted database.",
-        )
-        if result is None:
-            return False
-        try:
-            encrypt_plaintext_file(path, result.password)
-        except Exception as e:
-            messagebox.showerror(
-                "Encrypt database",
-                f"Could not encrypt vertex.db:\n{e}",
-                parent=parent,
+    try:
+        path = sql_store.db_path()
+
+        # First-time installation.
+        if not path.exists():
+
+            legacy_files = [
+                io.DATA_FILE,
+                io.ACCOUNT_MANAGERS_FILE,
+                io.TASKS_FILE,
+                io.MONTHLY_STATE_FILE,
+            ]
+
+            has_legacy_data = any(
+                p.exists() for p in legacy_files
             )
-            return False
-        set_session_key(result.password)
-        remember_key(result.password, result.remember)
-        _purge_plaintext_leftovers()
-        return True
 
-    if try_unlock_from_keyring(path):
-        _purge_plaintext_leftovers()
-        return True
+            has_legacy_data = (
+                has_legacy_data
+                or any(io.MATCH_RULES_DIR.glob("*.json"))
+                or any(io.DATA_ROOT.rglob("backups/*.json"))
+                or any(io.DATA_ROOT.rglob("vertex_*.db"))
+            )
 
-    while True:
-        result = prompt_unlock_password(
-            parent,
-            "Enter the password for the encrypted database.",
-        )
-        if result is None:
-            return False
-        if verify_open(path, result.password):
+            if has_legacy_data:
+                messagebox.showwarning(
+                    "Database Migration Required",
+                    "Existing data or backups were detected.\n\n"
+                    "Complete a verified database migration "
+                    "or recovery before starting Vertex.",
+                    parent=parent,
+                )
+                return False
+
+            result = prompt_set_password(
+                parent,
+                "Create a password for the new encrypted database.",
+                title="Initialize Vertex Database",
+            )
+
+            if result is None:
+                return False
+
             set_session_key(result.password)
-            remember_key(result.password, result.remember)
-            _purge_plaintext_leftovers()
+
+            sql_store.ensure_schema()
+
+            if not verify_open(path, result.password):
+                raise RuntimeError(
+                    "New database encryption verification failed."
+                )
+
+            if not sql_store.sql_db_ready():
+                raise RuntimeError(
+                    "Database initialization failed."
+                )
+
+            remember_key(
+                result.password,
+                result.remember,
+            )
+
             return True
-        messagebox.showerror("Unlock database", "That password did not open vertex.db.", parent=parent)
+
+        # Never automatically replace a damaged database.
+        if not path.is_file() or path.stat().st_size < 64:
+            raise RuntimeError(
+                "The existing database is invalid or incomplete. "
+                "Database recovery is required."
+            )
+
+        # Explicit conversion of an existing plaintext database.
+        if is_plaintext_sqlite(path):
+
+            result = prompt_set_password(
+                parent,
+                "The existing database is not encrypted.\n\n"
+                "Set a password to encrypt it.",
+                title="Encrypt Existing Database",
+            )
+
+            if result is None:
+                return False
+
+            encrypt_plaintext_file(
+                path,
+                result.password,
+            )
+
+            if not verify_open(path, result.password):
+                raise RuntimeError(
+                    "Database encryption verification failed."
+                )
+
+            set_session_key(result.password)
+
+            if not sql_store.sql_db_ready():
+                raise RuntimeError(
+                    "Encrypted database schema could not be verified."
+                )
+
+            remember_key(
+                result.password,
+                result.remember,
+            )
+
+            return True
+
+        # Existing encrypted database.
+        if try_unlock_from_keyring(path):
+
+            key = current_key()
+
+            if (
+                key
+                and verify_open(path, key)
+                and sql_store.sql_db_ready()
+            ):
+                return True
+
+            set_session_key(None)
+
+        while True:
+
+            result = prompt_unlock_password(
+                parent,
+                "Enter the password for the encrypted database.",
+            )
+
+            if result is None:
+                return False
+
+            if not verify_open(path, result.password):
+                messagebox.showerror(
+                    "Unlock Database",
+                    "Incorrect password or unreadable database.",
+                    parent=parent,
+                )
+                continue
+
+            set_session_key(result.password)
+
+            if not sql_store.sql_db_ready():
+                raise RuntimeError(
+                    "The database schema could not be verified."
+                )
+
+            remember_key(
+                result.password,
+                result.remember,
+            )
+
+            return True
+
+    except Exception as exc:
+
+        set_session_key(None)
+
+        messagebox.showerror(
+            "Database Initialization Failed",
+            "Vertex cannot safely open its encrypted database.\n\n"
+            "No plaintext fallback is permitted.\n\n"
+            f"{type(exc).__name__}",
+            parent=parent,
+        )
+
+        return False
 
 
 def ensure_password_for_new_database(parent) -> bool:

@@ -140,19 +140,114 @@ def apply_rekey(conn: Any, new_key: str) -> None:
 
 
 def verify_open(path: Path, key: str | None) -> bool:
-    """True when the file opens as a SQLite database with this key (or none)."""
-    sqlite = get_sqlite()
-    conn = sqlite.connect(str(path), timeout=5.0)
-    try:
-        if key:
-            apply_key(conn, key)
-        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-        return True
-    except Exception:
-        return False
-    finally:
-        conn.close()
+    path = Path(path)
+    conn = None
+    stage = "initialization"
 
+    try:
+        stage = "password validation"
+
+        if not key:
+            return False
+
+        stage = "file validation"
+
+        if not path.is_file():
+            LOG.error("Database file does not exist")
+            return False
+
+        if path.stat().st_size < 64:
+            LOG.error("Database file is incomplete")
+            return False
+
+        if is_plaintext_sqlite(path):
+            LOG.error("Plaintext database detected")
+            return False
+
+        stage = "SQLCipher initialization"
+
+        sqlite = get_sqlite()
+
+        stage = "database connection"
+
+        conn = sqlite.connect(
+            sqlite_file_uri(path, mode="rw"),
+            uri=True,
+            timeout=10.0,
+        )
+
+        stage = "apply encryption key"
+
+        apply_key(conn, key)
+
+        stage = "SQLCipher version verification"
+
+        cipher = conn.execute(
+            "PRAGMA cipher_version"
+        ).fetchone()
+
+        if not cipher or not cipher[0]:
+            raise RuntimeError(
+                "SQLCipher encryption is unavailable."
+            )
+
+        LOG.info("SQLCipher version: %s", cipher[0])
+
+        stage = "database authentication"
+
+        conn.execute(
+            "SELECT count(*) FROM sqlite_master"
+        ).fetchone()
+
+        LOG.info(
+            "Database password verification succeeded"
+        )
+
+        return True
+
+    except Exception as exc:
+        LOG.error(
+            "Database verification failed at stage '%s': %s: %s",
+            stage,
+            type(exc).__name__,
+            str(exc),
+        )
+
+        return False
+
+    finally:
+        if conn is not None:
+            conn.close()
+
+def sqlite_file_uri(
+    path: Path,
+    *,
+    mode: str = "rw",
+) -> str:
+    """
+    Build a SQLite-compatible file URI for both local
+    Windows paths and UNC network paths.
+    """
+
+    from urllib.parse import quote
+
+    if mode not in ("ro", "rw", "rwc"):
+        raise ValueError("Invalid SQLite connection mode.")
+
+    path = Path(path).resolve()
+    normalized = path.as_posix()
+
+    if normalized.startswith("//"):
+        # Windows UNC network path.
+        uri = "file://" + quote(
+            normalized,
+            safe="/:",
+        )
+    else:
+        # Standard local filesystem path.
+        uri = path.as_uri()
+
+    return f"{uri}?mode={mode}"
 
 def try_unlock_from_keyring(path: Path | None = None) -> bool:
     """Load a remembered passphrase and keep it if it opens the database."""

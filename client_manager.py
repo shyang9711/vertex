@@ -2726,164 +2726,703 @@ class App(ttk.Frame):
         change_database_password(self.winfo_toplevel())
 
     def _import_data_dialog(self):
+
+        from tkinter import simpledialog
+
+        parent = self.winfo_toplevel()
+
         path_str = filedialog.askopenfilename(
-            title="Import Data (JSON)",
-            filetypes=[("JSON files", "*.json"), ("All files", "*.*")],
+            title="Import Encrypted Vertex Data",
+            filetypes=[
+                (
+                    "Vertex encrypted exports",
+                    "*.vertexexport",
+                ),
+            ],
+            parent=parent,
         )
+
         if not path_str:
             return
 
         path = Path(path_str)
-        self.log.info("Importing data from %s", path)
 
-        stats = import_all_from_json(path, self.items)
+        if path.suffix.lower() != ".vertexexport":
 
-        # Reload account managers immediately so dropdowns reflect imports
-        try:
-            self.account_managers = self._load_account_managers()
-        except Exception:
-            pass
-
-        # Refresh dashboard tasks immediately (no restart needed)
-        try:
-            if hasattr(self, "dashboard") and self.dashboard:
-                self.dashboard.reload_from_disk()
-        except Exception:
-            pass
-
-        # always persist clients list if any were added
-        if stats.get("clients_added", 0):
-            save_clients(self.items, self._data_file_path)
-
-        # refresh UI (clients + suggestions). Tasks pages read from TASKS_FILE, but remap above makes them consistent.
-        self.populate()
-        self._update_suggestions()
-
-        if hasattr(self, "status"):
-            self.status.set(
-                f"Imported from {path.name} | "
-                f"clients +{stats.get('clients_added',0)}, "
-                f"AM +{stats.get('account_managers_added',0)}, "
-                f"tasks +{stats.get('tasks_added',0)}, "
-                f"rules +{stats.get('match_rules_added',0)}, "
-                f"vendor_lists {stats.get('vendor_lists_written',0)}"
+            messagebox.showerror(
+                "Import Denied",
+                "Only encrypted Vertex export "
+                "files are supported.",
+                parent=parent,
             )
 
+            return
+
+        database_password = (
+            simpledialog.askstring(
+                "Verify Database Password",
+                "Enter your current database "
+                "password:",
+                show="*",
+                parent=parent,
+            )
+        )
+
+        if database_password is None:
+            return
+
+        export_password = None
+
+        def confirm_import(preview):
+
+            return messagebox.askyesno(
+                "Confirm Encrypted Import",
+                (
+                    "The export file has been "
+                    "successfully authenticated.\n\n"
+
+                    f"File: {path.name}\n\n"
+
+                    f"Clients: "
+                    f"{preview['clients']}\n"
+
+                    f"Account managers: "
+                    f"{preview['account_managers']}\n"
+
+                    f"Tasks: "
+                    f"{preview['tasks']}\n"
+
+                    f"Match rules: "
+                    f"{preview['match_rules']}\n"
+
+                    f"Monthly data: "
+                    f"{'Included' if preview['monthly_state'] else 'None'}\n\n"
+
+                    "Existing client records will "
+                    "not be overwritten.\n"
+
+                    "Conflicting task records will "
+                    "cancel the import.\n\n"
+
+                    "A protected database backup "
+                    "will be created before any "
+                    "records are changed.\n\n"
+
+                    "Proceed with import?"
+                ),
+                parent=parent,
+            )
+
+        try:
+
+            export_password = (
+                simpledialog.askstring(
+                    "Unlock Export File",
+                    (
+                        f"File: {path.name}\n\n"
+
+                        "Enter the original password "
+                        "you created when exporting "
+                        "this file.\n\n"
+
+                        "This is NOT your current "
+                        "database password."
+                    ),
+                    show="*",
+                    parent=parent,
+                )
+            )
+
+            if export_password is None:
+                return
+
+            stats = import_all_from_json(
+                path,
+                self.items,
+                database_password=(
+                    database_password
+                ),
+                export_password=(
+                    export_password
+                ),
+                confirm_import=confirm_import,
+            )
+
+        except PermissionError:
+
+            messagebox.showerror(
+                "Import Denied",
+                "Import authorization failed "
+                "or access was denied.",
+                parent=parent,
+            )
+
+            return
+
+        except ModuleNotFoundError as exc:
+
+            self.log.error(
+                "Import dependency missing: %s",
+                exc.name or "unknown",
+            )
+
+            messagebox.showerror(
+                "Import Dependency Missing",
+                (
+                    "Required module:\n"
+                    f"{exc.name or 'unknown'}"
+                ),
+                parent=parent,
+            )
+
+            return
+
+        except Exception as exc:
+
+            error_type = type(exc).__name__
+
+            self.log.warning(
+                "Transactional import failed: %s",
+                error_type,
+            )
+
+            if error_type in (
+                "SecureExportError",
+                "TransactionalImportError",
+            ):
+
+                error_message = str(exc)
+
+            else:
+
+                error_message = (
+                    "The import could not be "
+                    "completed.\n\n"
+
+                    f"Error type: {error_type}\n\n"
+
+                    "Restart Vertex and verify the "
+                    "database before retrying."
+                )
+
+            messagebox.showerror(
+                "Import Failed",
+                error_message,
+                parent=parent,
+            )
+
+            return
+
+        finally:
+
+            database_password = None
+            export_password = None
+
+        if stats is None:
+
+            self.log.info(
+                "Encrypted import cancelled"
+            )
+
+            return
+
+        # The transaction has already committed.
+        # UI errors must not be reported as
+        # database import failures.
+
+        try:
+
+            self.account_managers = (
+                self._load_account_managers()
+            )
+
+            if getattr(
+                self, "dashboard", None
+            ):
+
+                self.dashboard.reload_from_disk()
+
+            self.populate()
+
+            self._update_suggestions()
+
+        except Exception as exc:
+
+            self.log.error(
+                "Import committed but UI refresh "
+                "failed: %s",
+                type(exc).__name__,
+            )
+
+            messagebox.showwarning(
+                "Import Saved",
+                (
+                    "The imported data was saved "
+                    "successfully.\n\n"
+
+                    "However, the interface could "
+                    "not be refreshed.\n\n"
+
+                    "Please restart Vertex."
+                ),
+                parent=parent,
+            )
+
+            return
+
+        self.log.info(
+            "Transactional encrypted import "
+            "completed successfully"
+        )
+
+        messagebox.showinfo(
+            "Import Complete",
+            (
+                "The import transaction was "
+                "successfully committed.\n\n"
+
+                f"Clients added: "
+                f"{stats['clients_added']}\n"
+
+                f"Existing clients preserved: "
+                f"{stats['clients_skipped_duplicates']}\n\n"
+
+                f"Account managers added: "
+                f"{stats['account_managers_added']}\n"
+
+                f"Account managers skipped: "
+                f"{stats['account_managers_skipped']}\n\n"
+
+                f"Tasks added: "
+                f"{stats['tasks_added']}\n"
+
+                f"Duplicate tasks skipped: "
+                f"{stats['tasks_skipped_duplicates']}\n\n"
+
+                f"Match rules added: "
+                f"{stats['match_rules_added']}\n"
+
+                f"Match rules skipped: "
+                f"{stats['match_rules_skipped']}\n\n"
+
+                f"Monthly data imported: "
+                f"{'Yes' if stats['monthly_state_imported'] else 'No'}\n\n"
+
+                f"Protected backup created: "
+                f"{'Yes' if stats['backup_created'] else 'Not needed'}"
+            ),
+            parent=parent,
+        )
+
     def _export_selected_dialog(self):
+        from tkinter import simpledialog
+
         win = tk.Toplevel(self)
-        win.title("Export Data")
-        win.transient(self)
+        win.title("Secure Data Export")
+        win.transient(self.winfo_toplevel())
+        win.resizable(False, False)
         win.grab_set()
 
-        # --- state ---
-        var_all = tk.BooleanVar(value=True)
-        var_clients = tk.BooleanVar(value=True)
-        var_include_logs = tk.BooleanVar(value=True)
-        var_include_trackers = tk.BooleanVar(value=True)
-        var_rules = tk.BooleanVar(value=True)
-        var_monthly = tk.BooleanVar(value=True)
-        var_tasks = tk.BooleanVar(value=True)
-        var_vendors = tk.BooleanVar(value=True)
+        frm = ttk.Frame(win, padding=16)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frm,
+            text="Secure Data Export",
+            font=("Segoe UI", 13, "bold"),
+        ).pack(anchor="w")
+
+        ttk.Label(
+            frm,
+            text=(
+                "Export selected data into a password-protected "
+                "encrypted Vertex file."
+            ),
+            wraplength=420,
+        ).pack(anchor="w", pady=(4, 12))
+
+        var_all = tk.BooleanVar(value=False)
+
+        options = {
+            "clients": tk.BooleanVar(value=False),
+            "include_logs": tk.BooleanVar(value=False),
+            "include_trackers": tk.BooleanVar(value=False),
+            "match_rules": tk.BooleanVar(value=False),
+            "monthly_data": tk.BooleanVar(value=False),
+            "tasks": tk.BooleanVar(value=False),
+            "vendor_lists": tk.BooleanVar(value=False),
+        }
+
+        categories = (
+            "clients",
+            "match_rules",
+            "monthly_data",
+            "tasks",
+            "vendor_lists",
+        )
 
         folder_var = tk.StringVar(value="")
 
-        def set_children(state: bool):
-            var_clients.set(state)
-            var_rules.set(state)
-            var_monthly.set(state)
-            var_tasks.set(state)
-            var_vendors.set(state)
+        def sync_selection():
+            clients_enabled = options["clients"].get()
 
-        def on_all_toggle():
-            set_children(var_all.get())
+            cb_logs.configure(
+                state="normal" if clients_enabled else "disabled"
+            )
 
-        def on_child_toggle():
-            # If any child unchecked -> All becomes false. If all checked -> All true.
-            all_on = all([
-                var_clients.get(),
-                var_rules.get(),
-                var_monthly.get(),
-                var_tasks.get(),
-                var_vendors.get(),
-            ])
-            var_all.set(all_on)
+            cb_trackers.configure(
+                state="normal" if clients_enabled else "disabled"
+            )
 
-            if var_clients.get():
-                cb_logs.config(state="normal")
-                cb_trackers.config(state="normal")
-            else:
-                cb_logs.config(state="disabled")
-                var_include_logs.set(False)
-                cb_trackers.config(state="disabled")
-                var_include_trackers.set(False)
+            if not clients_enabled:
+                options["include_logs"].set(False)
+                options["include_trackers"].set(False)
+
+            var_all.set(
+                all(v.get() for v in options.values())
+            )
+
+        def toggle_all():
+            value = var_all.get()
+
+            for var in options.values():
+                var.set(value)
+
+            sync_selection()
+
+        ttk.Checkbutton(
+            frm,
+            text="Select All",
+            variable=var_all,
+            command=toggle_all,
+        ).pack(anchor="w", pady=(0, 6))
+
+        ttk.Checkbutton(
+            frm,
+            text="Clients (includes Account Managers)",
+            variable=options["clients"],
+            command=sync_selection,
+        ).pack(anchor="w")
+
+        cb_logs = ttk.Checkbutton(
+            frm,
+            text="Include Client Logs",
+            variable=options["include_logs"],
+            command=sync_selection,
+        )
+        cb_logs.pack(anchor="w", padx=24)
+
+        cb_trackers = ttk.Checkbutton(
+            frm,
+            text="Include Client Trackers",
+            variable=options["include_trackers"],
+            command=sync_selection,
+        )
+        cb_trackers.pack(anchor="w", padx=24)
+
+        labels = {
+            "match_rules": "Match Rules",
+            "monthly_data": "Monthly Data",
+            "tasks": "Tasks",
+            "vendor_lists": "Vendor Lists",
+        }
+
+        for key, label in labels.items():
+            ttk.Checkbutton(
+                frm,
+                text=label,
+                variable=options[key],
+                command=sync_selection,
+            ).pack(anchor="w")
+
+        ttk.Separator(
+            frm,
+            orient="horizontal",
+        ).pack(fill="x", pady=12)
+
+        ttk.Label(
+            frm,
+            text="Security",
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+
+        ttk.Label(
+            frm,
+            text="Encryption: AES-256-GCM (required)",
+        ).pack(anchor="w", pady=(4, 2))
+
+        ttk.Label(
+            frm,
+            text="Output format: .vertexexport",
+        ).pack(anchor="w")
+
+        ttk.Separator(
+            frm,
+            orient="horizontal",
+        ).pack(fill="x", pady=12)
+
         def choose_folder():
-            folder = filedialog.askdirectory(title="Choose export folder")
+            folder = filedialog.askdirectory(
+                title="Choose export folder",
+                parent=win,
+            )
+
             if folder:
                 folder_var.set(folder)
 
-        # --- UI ---
-        frm = tk.Frame(win, padx=12, pady=12)
-        frm.pack(fill="both", expand=True)
+        folder_row = ttk.Frame(frm)
+        folder_row.pack(fill="x")
 
-        tk.Label(frm, text="Choose what to export:").pack(anchor="w")
+        ttk.Entry(
+            folder_row,
+            textvariable=folder_var,
+            state="readonly",
+            width=35,
+        ).pack(
+            side="left",
+            fill="x",
+            expand=True,
+        )
 
-        tk.Checkbutton(frm, text="All", variable=var_all, command=on_all_toggle).pack(anchor="w", pady=(6, 0))
-
-        tk.Checkbutton(frm, text="Clients (includes Account Managers)", variable=var_clients, command=on_child_toggle).pack(anchor="w")
-        cb_logs = tk.Checkbutton(frm, text="↳ Include Client Logs", variable=var_include_logs, command=on_child_toggle)
-        cb_logs.pack(anchor="w", padx=24)
-        cb_trackers = tk.Checkbutton(frm, text="↳ Include Trackers", variable=var_include_trackers, command=on_child_toggle)
-        cb_trackers.pack(anchor="w", padx=24)
-        tk.Checkbutton(frm, text="Match Rules", variable=var_rules, command=on_child_toggle).pack(anchor="w")
-        tk.Checkbutton(frm, text="Monthly Data", variable=var_monthly, command=on_child_toggle).pack(anchor="w")
-        tk.Checkbutton(frm, text="Tasks", variable=var_tasks, command=on_child_toggle).pack(anchor="w")
-        tk.Checkbutton(frm, text="Vendor Lists (CSV)", variable=var_vendors, command=on_child_toggle).pack(anchor="w")
-
-        sep = tk.Frame(frm, height=10)
-        sep.pack()
-
-        row = tk.Frame(frm)
-        row.pack(fill="x")
-        tk.Button(row, text="Choose Folder…", command=choose_folder).pack(side="left")
-        tk.Label(row, textvariable=folder_var).pack(side="left", padx=8)
-
-        btns = tk.Frame(frm)
-        btns.pack(fill="x", pady=(12, 0))
+        ttk.Button(
+            folder_row,
+            text="Browse...",
+            command=choose_folder,
+        ).pack(side="left", padx=(6, 0))
 
         def do_export():
             folder = folder_var.get().strip()
+
             if not folder:
-                messagebox.showwarning("Export", "Please choose an export folder.")
+                messagebox.showwarning(
+                    "Export",
+                    "Choose an export folder.",
+                    parent=win,
+                )
                 return
 
             selections = {
-                "clients": var_clients.get(),
-                "include_logs": var_include_logs.get(),
-                "include_trackers": var_include_trackers.get(),
-                "match_rules": var_rules.get(),
-                "monthly_data": var_monthly.get(),
-                "tasks": var_tasks.get(),
-                "vendor_lists": var_vendors.get(),
+                key: var.get()
+                for key, var in options.items()
             }
-            if not any(selections.values()):
-                messagebox.showwarning("Export", "Please select at least one item to export.")
+
+            if not any(
+                selections.get(key)
+                for key in categories
+            ):
+                messagebox.showwarning(
+                    "Export",
+                    "Select at least one data category.",
+                    parent=win,
+                )
                 return
 
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-            out_path = Path(folder) / f"Vertex_Export_{ts}.json"
+            database_password = simpledialog.askstring(
+                "Verify Database Password",
+                "Enter the current database password:",
+                show="*",
+                parent=win,
+            )
+
+            if database_password is None:
+                return
+
+            export_password = None
+            confirmation = None
 
             try:
-                export_selected_to_json(out_path, self.items, selections)
-                messagebox.showinfo("Export", f"Exported successfully to:\n{out_path}")
+                try:
+                    from vertex.utils.io import (
+                        require_export_authorization,
+                    )
+                    from vertex.utils.secure_export import (
+                        MIN_EXPORT_PASSWORD_LEN,
+                    )
+
+                except ModuleNotFoundError as exc:
+                    if exc.name not in (
+                        "vertex",
+                        "vertex.utils",
+                        "vertex.utils.io",
+                        "vertex.utils.secure_export",
+                    ):
+                        raise
+
+                    from utils.io import (
+                        require_export_authorization,
+                    )
+                    from utils.secure_export import (
+                        MIN_EXPORT_PASSWORD_LEN,
+                    )
+
+                require_export_authorization(
+                    database_password
+                )
+
+                export_password = simpledialog.askstring(
+                    "Export Password",
+                    (
+                        "Create a password for this export file.\n\n"
+                        f"Minimum {MIN_EXPORT_PASSWORD_LEN} characters."
+                    ),
+                    show="*",
+                    parent=win,
+                )
+
+                if export_password is None:
+                    return
+
+                if len(export_password) < MIN_EXPORT_PASSWORD_LEN:
+                    messagebox.showwarning(
+                        "Export Password",
+                        (
+                            "The export password must contain "
+                            f"at least {MIN_EXPORT_PASSWORD_LEN} characters."
+                        ),
+                        parent=win,
+                    )
+                    return
+
+                if export_password == database_password:
+                    messagebox.showwarning(
+                        "Export Password",
+                        "Use a password different from the database password.",
+                        parent=win,
+                    )
+                    return
+
+                confirmation = simpledialog.askstring(
+                    "Confirm Export Password",
+                    "Enter the export password again:",
+                    show="*",
+                    parent=win,
+                )
+
+                if confirmation is None:
+                    return
+
+                if confirmation != export_password:
+                    messagebox.showerror(
+                        "Export Password",
+                        "Passwords do not match.",
+                        parent=win,
+                    )
+                    return
+
+                ts = datetime.now().strftime(
+                    "%Y%m%d_%H%M%S_%f"
+                )
+
+                out_path = (
+                    Path(folder)
+                    / f"Vertex_Export_{ts}.vertexexport"
+                )
+
+                export_selected_to_json(
+                    out_path,
+                    self.items,
+                    selections,
+                    database_password=database_password,
+                    export_password=export_password,
+                )
+
+                self.log.info(
+                    "Encrypted data export succeeded"
+                )
+
+                messagebox.showinfo(
+                    "Export Complete",
+                    f"Encrypted export created:\n\n{out_path}",
+                    parent=win,
+                )
+
                 win.destroy()
-            except Exception as e:
-                messagebox.showerror("Export Failed", f"{e}")
 
-        tk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
-        tk.Button(btns, text="Export", command=do_export).pack(side="right", padx=(0, 8))
+            except PermissionError:
+                self.log.warning(
+                    "Export authorization rejected"
+                )
 
-        # default: All checked
-        on_all_toggle()
+                messagebox.showerror(
+                    "Export Denied",
+                    "Database password verification failed.",
+                    parent=win,
+                )
+
+            except ModuleNotFoundError as exc:
+                missing_module = exc.name or "unknown"
+
+                self.log.error(
+                    "Secure export failed: missing module '%s'",
+                    missing_module,
+                )
+
+                messagebox.showerror(
+                    "Export Dependency Missing",
+                    (
+                        "A required encryption module is missing.\n\n"
+                        f"Module: {missing_module}\n\n"
+                        "Please verify the application installation."
+                    ),
+                    parent=win,
+                )
+
+            except UnicodeDecodeError as exc:
+                self.log.error(
+                    "Secure export encoding failure: "
+                    "encoding=%s, position=%s, reason=%s",
+                    exc.encoding,
+                    exc.start,
+                    exc.reason,
+                )
+
+                messagebox.showerror(
+                    "Export Encoding Error",
+                    (
+                        "A data file could not be decoded.\n\n"
+                        f"Encoding: {exc.encoding}\n"
+                        f"Position: {exc.start}\n"
+                        f"Reason: {exc.reason}"
+                    ),
+                    parent=win,
+                )
+
+            except Exception as exc:
+                self.log.error(
+                    "Secure export failed: %s",
+                    type(exc).__name__,
+                )
+
+                messagebox.showerror(
+                    "Export Failed",
+                    (
+                        "Could not create the encrypted export.\n\n"
+                        f"Error type: {type(exc).__name__}"
+                    ),
+                    parent=win,
+                )
+
+            finally:
+                database_password = None
+                export_password = None
+                confirmation = None
+
+        buttons = ttk.Frame(frm)
+        buttons.pack(fill="x", pady=(16, 0))
+
+        ttk.Button(
+            buttons,
+            text="Cancel",
+            command=win.destroy,
+        ).pack(side="right")
+
+        ttk.Button(
+            buttons,
+            text="Export Encrypted Data",
+            command=do_export,
+        ).pack(side="right", padx=(0, 8))
+
+        sync_selection()
 
     # ---------- Misc ----------
     def _show_context_menu(self, event):

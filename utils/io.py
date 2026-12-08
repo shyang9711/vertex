@@ -50,6 +50,10 @@ except ImportError:
 
 LOG = get_logger("io")
 
+class TransactionalImportError(RuntimeError):
+    """An import cannot be completed safely."""
+
+    pass
 
 # Data directory setup (same as client_manager.py)
 def portable_root() -> Path:
@@ -205,6 +209,23 @@ def sql_db_ready() -> bool:
     except Exception:
         return False
 
+def require_encrypted_database():
+    try:
+        from vertex.utils.db_crypto import DatabaseLockedError
+    except ModuleNotFoundError:
+        from utils.db_crypto import DatabaseLockedError
+
+    if not sql_db_ready():
+        LOG.warning(
+            "Storage operation blocked: encrypted database unavailable"
+        )
+
+        raise DatabaseLockedError(
+            "The encrypted database is unavailable. "
+            "Plaintext storage is prohibited."
+        )
+
+    return _sql()
 
 def migrate_json_to_sql(**kwargs):
     return _sql().migrate_json_to_sql(**kwargs)
@@ -215,176 +236,171 @@ def backup_db(**kwargs):
 
 
 def ensure_json_migrated_to_sql() -> dict:
-    """Copy each JSON store into SQL when that store has JSON and no SQL data yet."""
-    try:
-        return _sql().migrate_missing_json_to_sql()
-    except Exception:
-        LOG.exception("Startup JSON→SQL migrate failed")
-        return {}
+    """
+    Automatic legacy migration is disabled.
+
+    Normal application operations must use the
+    encrypted database exclusively.
+    """
+
+    return {}
 
 
 def retire_json_artifacts() -> dict:
-    """Delete live JSON data files and their plaintext backups after SQL holds the data."""
-    removed: list[str] = []
-    errors: list[str] = []
-    files = [
-        DATA_FILE,
-        ACCOUNT_MANAGERS_FILE,
-        TASKS_FILE,
-        MONTHLY_STATE_FILE,
-    ]
-    try:
-        if MATCH_RULES_DIR.exists():
-            files.extend(sorted(MATCH_RULES_DIR.glob("*.json")))
-    except Exception:
-        pass
-    folders = [
-        CLIENTS_DIR / "backups",
-        TASKS_DIR / "backups",
-        MONTHLY_DATA_DIR / "backups",
-        MATCH_RULES_DIR / "backups",
-    ]
-    for path in files:
-        try:
-            if path.exists() and path.is_file():
-                path.unlink()
-                removed.append(str(path))
-        except Exception as e:
-            errors.append(f"{path}: {e}")
-    for folder in folders:
-        try:
-            if folder.exists() and folder.is_dir():
-                shutil.rmtree(folder)
-                removed.append(str(folder))
-        except Exception as e:
-            errors.append(f"{folder}: {e}")
-    if removed:
-        LOG.info("Retired JSON artifacts (%s)", len(removed))
-    if errors:
-        LOG.warning("JSON retire errors: %s", errors)
-    return {"removed": removed, "errors": errors}
+    """
+    Automatic deletion of legacy data is disabled.
 
+    Legacy files and backups must remain intact
+    until migration has been verified.
+    """
+
+    LOG.warning(
+        "Automatic legacy data retirement is disabled."
+    )
+
+    return {
+        "removed": [],
+        "errors": [],
+    }
 
 def _is_primary_clients_path(path: Path | None) -> bool:
     if path is None:
         return True
+
     try:
         return Path(path).resolve() == DATA_FILE.resolve()
+
     except Exception:
         return False
 
-
 def load_account_managers() -> list:
-    ensure_json_migrated_to_sql()
-    if sql_db_ready():
-        try:
-            data = _sql().load_account_managers_payloads()
-            return data if isinstance(data, list) else []
-        except Exception:
-            LOG.exception("SQL account managers load failed")
-            if messagebox:
-                messagebox.showerror("Load Error", "Couldn't read account managers from the encrypted database.")
-            return []
-    data = _read_json_file(ACCOUNT_MANAGERS_FILE, default=[])
-    return data if isinstance(data, list) else []
+    sql = require_encrypted_database()
+
+    data = sql.load_account_managers_payloads()
+
+    if not isinstance(data, list):
+        raise RuntimeError(
+            "Invalid account manager data in encrypted database."
+        )
+
+    return data
 
 
 def save_account_managers(managers: list) -> None:
     if not isinstance(managers, list):
-        managers = []
-    if sql_db_ready():
-        _sql().save_account_managers_payloads(managers)
-        return
-    ACCOUNT_MANAGERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    ACCOUNT_MANAGERS_FILE.write_text(
-        json.dumps(managers, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+        raise TypeError(
+            "Account managers must be a list."
+        )
+
+    sql = require_encrypted_database()
+    sql.save_account_managers_payloads(managers)
 
 
 def load_tasks_list(path: Path | None = None) -> list:
-    ensure_json_migrated_to_sql()
-    if sql_db_ready():
-        try:
-            data = _sql().load_tasks_payloads()
-            return data if isinstance(data, list) else []
-        except Exception:
-            LOG.exception("SQL tasks load failed")
-            if messagebox:
-                messagebox.showerror("Load Error", "Couldn't read tasks from the encrypted database.")
-            return []
-    target = Path(path) if path is not None else TASKS_FILE
-    data = _read_json_file(target, default=[])
-    return data if isinstance(data, list) else []
+    sql = require_encrypted_database()
+
+    if path is not None:
+        if Path(path).resolve() != TASKS_FILE.resolve():
+            raise PermissionError(
+                "Loading tasks from external plaintext files "
+                "is prohibited."
+            )
+
+    data = sql.load_tasks_payloads()
+
+    if not isinstance(data, list):
+        raise RuntimeError(
+            "Invalid task data in encrypted database."
+        )
+
+    return data
 
 
-def save_tasks_list(tasks: list, path: Path | None = None) -> None:
+def save_tasks_list(
+    tasks: list,
+    path: Path | None = None,
+) -> None:
+
     if not isinstance(tasks, list):
-        tasks = []
-    if sql_db_ready():
-        _sql().save_tasks_payloads(tasks)
-        return
-    target = Path(path) if path is not None else TASKS_FILE
-    backup_file(target)
-    _write_json_file(target, tasks)
+        raise TypeError("Tasks must be a list.")
+
+    if path is not None:
+        if Path(path).resolve() != TASKS_FILE.resolve():
+            raise PermissionError(
+                "Saving tasks to external plaintext "
+                "files is prohibited."
+            )
+
+    sql = require_encrypted_database()
+
+    sql.save_tasks_payloads(tasks)
 
 
 def load_monthly_state() -> dict:
-    ensure_json_migrated_to_sql()
-    if sql_db_ready():
-        try:
-            data = _sql().load_monthly_state_payload()
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            LOG.exception("SQL monthly state load failed")
-            return {}
-    data = _read_json_file(MONTHLY_STATE_FILE, default={})
-    return data if isinstance(data, dict) else {}
+    sql = require_encrypted_database()
+
+    data = sql.load_monthly_state_payload()
+
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            "Invalid monthly state in encrypted database."
+        )
+
+    return data
 
 
 def save_monthly_state(blob: dict) -> None:
     if not isinstance(blob, dict):
-        blob = {}
-    if sql_db_ready():
-        _sql().save_monthly_state_payload(blob)
-        return
-    MONTHLY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _write_json_file(MONTHLY_STATE_FILE, blob)
+        raise TypeError(
+            "Monthly state must be a dictionary."
+        )
+
+    sql = require_encrypted_database()
+    sql.save_monthly_state_payload(blob)
 
 
 def load_match_rules_map() -> dict:
-    ensure_json_migrated_to_sql()
-    if sql_db_ready():
-        try:
-            data = _sql().load_json_files("match_rules")
-            return data if isinstance(data, dict) else {}
-        except Exception:
-            LOG.exception("SQL match rules load failed")
-            return {}
-    rules = {}
-    if MATCH_RULES_DIR.exists():
-        for p in MATCH_RULES_DIR.glob("*.json"):
-            rules[p.name] = _read_json_file(p, default={})
-    return rules
+    sql = require_encrypted_database()
+
+    data = sql.load_json_files("match_rules")
+
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            "Invalid match rules in encrypted database."
+        )
+
+    return data
 
 
 def save_match_rule(filename: str, contents) -> None:
-    filename = str(filename)
-    if sql_db_ready():
-        _sql().save_json_file("match_rules", filename, contents)
-        return
-    MATCH_RULES_DIR.mkdir(parents=True, exist_ok=True)
-    dest = MATCH_RULES_DIR / filename
-    dest.write_text(json.dumps(contents, indent=2, ensure_ascii=False), encoding="utf-8")
+    filename = validate_import_filename(
+        filename,
+        ".json",
+    )
+
+    sql = require_encrypted_database()
+
+    sql.save_json_file(
+        "match_rules",
+        filename,
+        contents,
+    )
 
 
 def match_rule_exists(filename: str) -> bool:
-    filename = str(filename)
-    if sql_db_ready():
-        try:
-            return bool(_sql().json_file_exists("match_rules", filename))
-        except Exception:
-            pass
-    return (MATCH_RULES_DIR / filename).exists()
+    filename = validate_import_filename(
+        filename,
+        ".json",
+    )
+
+    sql = require_encrypted_database()
+
+    return bool(
+        sql.json_file_exists(
+            "match_rules",
+            filename,
+        )
+    )
 
 
 def _clients_from_raw_list(data) -> List[Dict[str, Any]]:
@@ -474,65 +490,33 @@ def _clients_from_raw_list(data) -> List[Dict[str, Any]]:
     return out
 
 
-def load_clients(path: Path | None = None, _from_backup: bool = False) -> List[Dict[str, Any]]:
-    """Load clients from the encrypted database, or from JSON before migration.
+def load_clients(
+    path: Path | None = None,
+    _from_backup: bool = False,
+) -> List[Dict[str, Any]]:
 
-    If a JSON file is missing or unreadable before SQL exists, attempt recovery
-    from the newest valid backup before falling back to an empty list.
-    """
-    target = (path or DATA_FILE).resolve()
-    if not _from_backup:
-        ensure_json_migrated_to_sql()
-    if not _from_backup and _is_primary_clients_path(target) and sql_db_ready():
-        try:
-            return _clients_from_raw_list(_sql().load_clients_payloads())
-        except Exception:
-            LOG.exception("SQL clients load failed")
-            if messagebox:
-                messagebox.showerror("Load Error", "Couldn't read clients from the encrypted database.")
-            return []
-    if not target.exists():
-        if not _from_backup and DB_FILE.exists():
-            return []
-        # File deleted/missing: try to recover from the newest valid backup first.
-        if not _from_backup:
-            bak = latest_valid_backup(target)
-            if bak is not None:
-                LOG.warning("clients.json missing; recovering from backup: %s", bak)
-                recovered = load_clients(bak, _from_backup=True)
-                try:
-                    save_clients(recovered, target)
-                except Exception:
-                    pass
-                if messagebox:
-                    messagebox.showwarning(
-                        "Recovered from backup",
-                        f"clients.json was missing and was restored from a backup:\n{bak.name}",
-                    )
-                return recovered
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text("[]", encoding="utf-8")
-        return []
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-        return _clients_from_raw_list(data)
-    except Exception as e:
-        LOG.exception("Failed to load clients.json: %s", e)
-        # Corrupt file: try to recover from the newest valid backup.
-        if not _from_backup:
-            bak = latest_valid_backup(target)
-            if bak is not None:
-                LOG.warning("clients.json unreadable; recovering from backup: %s", bak)
-                recovered = load_clients(bak, _from_backup=True)
-                if messagebox:
-                    messagebox.showwarning(
-                        "Recovered from backup",
-                        f"clients.json could not be read and was restored from a backup:\n{bak.name}",
-                    )
-                return recovered
-        if messagebox:
-            messagebox.showerror("Load Error", f"Couldn't read clients.json:\n{e}")
-        return []
+    if _from_backup:
+        raise PermissionError(
+            "Plaintext backup recovery is prohibited "
+            "during normal application operation."
+        )
+
+    if not _is_primary_clients_path(path):
+        raise PermissionError(
+            "Loading clients from external plaintext "
+            "files is prohibited."
+        )
+
+    sql = require_encrypted_database()
+
+    data = sql.load_clients_payloads()
+
+    if not isinstance(data, list):
+        raise RuntimeError(
+            "Invalid client data in encrypted database."
+        )
+
+    return _clients_from_raw_list(data)
 
 
 def _normalize_clients_for_io(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -585,50 +569,36 @@ def _normalize_clients_for_io(items: List[Dict[str, Any]]) -> List[Dict[str, Any
     return out
 
 
-def save_clients(items: List[Dict[str, Any]], path: Path | None = None) -> None:
-    """
-    Save current in-memory clients to the program's internal clients.json.
-    If path is given, write there (same path as load avoids cache/path confusion).
-    Runs remove_stale_back_links so relation changes are reflected in data every time.
-    """
-    if not items:
-        return
-    remove_stale_back_links(items, log=LOG)
+def save_clients(
+    items: List[Dict[str, Any]],
+    path: Path | None = None,
+) -> None:
+
+    if not isinstance(items, list):
+        raise TypeError("Clients must be a list.")
+
+    sql = require_encrypted_database()
+
+    if path is not None:
+        if Path(path).resolve() != DATA_FILE.resolve():
+            raise PermissionError(
+                "Saving client data to external plaintext "
+                "files is prohibited."
+            )
+
+    remove_stale_back_links(
+        items,
+        log=LOG,
+    )
+
     to_save = _normalize_clients_for_io(items)
-    target = (path or DATA_FILE).resolve()
-    if _is_primary_clients_path(target) and sql_db_ready():
-        try:
-            _sql().save_clients_payloads(to_save)
-            LOG.info("save_clients: wrote %s clients to SQL", len(to_save))
-            return
-        except Exception as e:
-            LOG.exception("SQL clients save failed")
-            if messagebox:
-                messagebox.showerror("Save Error", f"Couldn't save to the encrypted database:\n{e}")
-            return
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # Snapshot the current good file before overwriting it.
-        backup_file(target)
-        data = json.dumps(to_save, indent=2, ensure_ascii=False)
-        with target.open("w", encoding="utf-8") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        LOG.info("save_clients: wrote %s to %s", len(to_save), target)
-        # Verify read-back so we catch wrong path / cache / sync issues
-        try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            if isinstance(raw, list) and len(raw) == len(to_save):
-                pass
-            else:
-                LOG.warning("save_clients: verify read-back shape mismatch at %s", target)
-        except Exception as verify_err:
-            LOG.warning("save_clients: verify read-back failed: %s", verify_err)
-    except Exception as e:
-        LOG.exception("Error writing clients.json: %s", e)
-        if messagebox:
-            messagebox.showerror("Save Error", f"Couldn't save clients.json:\n{e}")
+
+    sql.save_clients_payloads(to_save)
+
+    LOG.info(
+        "save_clients: wrote %s clients to encrypted database",
+        len(to_save),
+    )
 
 
 def migrate_tasks_client_to_client(tasks_path: Path, remove_old_keys: bool = True) -> dict:
@@ -926,343 +896,1207 @@ def _deep_merge_no_overwrite(dst, src):
                 dst.append(item)
     # else: keep dst unchanged
 
+def require_export_authorization(
+    database_password: str,
+) -> None:
 
-def export_all_to_json(out_path: Path, clients: list[dict]):
-    """
-    Export ALL program data into a single JSON file.
-    Includes:
-      - clients + account_managers
-      - tasks + monthly_state
-      - match_rules/*.json (including vendor_rules_*.json, accounts_*.json, client_list.json)
-      - vendor_lists/*.csv
-    """
-    out_path = Path(out_path)
+    try:
+        from vertex.utils.db_crypto import verify_open
+    except ModuleNotFoundError:
+        from utils.db_crypto import verify_open
 
-    def _read_text(p: Path) -> str:
-        return p.read_text(encoding="utf-8", errors="replace")
+    if not verify_open(DB_FILE, database_password):
+        LOG.warning("Export authorization failed")
+
+        raise PermissionError(
+            "Database password verification failed."
+        )
+
+def export_all_to_json(
+    out_path: Path,
+    clients: list[dict],
+    *,
+    database_password: str,
+    export_password: str,
+):
+    return export_selected_to_json(
+        out_path,
+        clients,
+        {
+            "clients": True,
+            "include_logs": True,
+            "include_trackers": True,
+            "match_rules": True,
+            "monthly_data": True,
+            "tasks": True,
+            "vendor_lists": True,
+        },
+        database_password=database_password,
+        export_password=export_password,
+    )
+
+
+def export_selected_to_json(
+    out_path: Path,
+    clients: list[dict],
+    selections: dict,
+    *,
+    database_password: str,
+    export_password: str,
+):
+    try:
+        from vertex.utils.secure_export import (
+            write_secure_export,
+        )
+
+    except ModuleNotFoundError as exc:
+        if exc.name not in (
+            "vertex",
+            "vertex.utils",
+            "vertex.utils.secure_export",
+        ):
+            raise
+
+        from utils.secure_export import (
+            write_secure_export,
+        )
+
+    require_export_authorization(
+        database_password
+    )
+
+    sql = _sql()
+
+    categories = (
+        "clients",
+        "tasks",
+        "monthly_data",
+        "match_rules",
+        "vendor_lists",
+    )
+
+    if not any(selections.get(k) for k in categories):
+        raise ValueError(
+            "Select at least one data category."
+        )
 
     payload = {
         "version": 1,
-        "clients": clients,
-        "account_managers": [],
-        "tasks": [],
-        "monthly_state": {},
-        "match_rules": {},    # filename -> parsed json
-        "vendor_lists": {},   # filename -> csv text
+        "exported_at": datetime.now().isoformat(
+            timespec="seconds"
+        ),
+        "includes": {
+            k: bool(v)
+            for k, v in selections.items()
+        },
     }
 
-    # account managers / tasks / monthly / match rules (SQL if present)
-    payload["account_managers"] = load_account_managers()
-    payload["tasks"] = load_tasks_list()
-    payload["monthly_state"] = load_monthly_state()
-    payload["match_rules"] = load_match_rules_map()
-
-    # vendor_lists/*.csv
-    if VENDOR_LISTS_DIR.exists():
-        for p in VENDOR_LISTS_DIR.glob("*.csv"):
-            payload["vendor_lists"][p.name] = _read_text(p)
-
-        # some of your files are .CSV uppercase
-        for p in VENDOR_LISTS_DIR.glob("*.CSV"):
-            payload["vendor_lists"][p.name] = _read_text(p)
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def export_selected_to_json(out_path: Path, clients: list[dict], selections: dict):
-    """
-    Export selected program data into a single JSON file.
-
-    selections keys (bool):
-      - clients
-      - include_logs
-      - include_trackers
-      - match_rules
-      - monthly_data
-      - tasks
-      - vendor_lists
-    Notes:
-      - "clients" includes account_managers.json too.
-      - include_trackers controls file_requests / annual_reminders / client_issues.
-      - vendor_lists are stored as filename -> csv text.
-      - match_rules are stored as filename -> json content.
-    """
-    out_path = Path(out_path)
-
-    payload = {
-        "version": 1,
-        "exported_at": datetime.now().isoformat(timespec="seconds"),
-        "includes": {k: bool(v) for k, v in selections.items()},
-    }
-
-    # Clients (+ account managers)
     if selections.get("clients"):
-        include_logs = bool(selections.get("include_logs", True))
-        include_trackers = bool(selections.get("include_trackers", True))
+        cleaned = copy.deepcopy(clients)
 
-        if include_logs and include_trackers:
-            payload["clients"] = clients
-        else:
-            cleaned = copy.deepcopy(clients)
-            for c in cleaned:
-                if isinstance(c, dict):
-                    if not include_logs:
-                        c["logs"] = []
-                    if not include_trackers:
-                        c["file_requests"] = []
-                        c["annual_reminders"] = []
-                        c["client_issues"] = []
-            payload["clients"] = cleaned
-
-        payload["account_managers"] = load_account_managers()
-
-    # Tasks
-    if selections.get("tasks"):
-        payload["tasks"] = load_tasks_list()
-
-    # Monthly data
-    if selections.get("monthly_data"):
-        payload["monthly_state"] = load_monthly_state()
-
-    # Match rules (all *.json under match_rules/)
-    if selections.get("match_rules"):
-        payload["match_rules"] = load_match_rules_map()
-
-    # Vendor lists (all *.csv or *.CSV under vendor_lists/)
-    if selections.get("vendor_lists"):
-        vendor_lists = {}
-        if VENDOR_LISTS_DIR.exists():
-            for p in list(VENDOR_LISTS_DIR.glob("*.csv")) + list(VENDOR_LISTS_DIR.glob("*.CSV")):
-                vendor_lists[p.name] = p.read_text(encoding="utf-8", errors="replace")
-        payload["vendor_lists"] = vendor_lists
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def import_all_from_json(in_path: Path, clients: list[dict]) -> dict:
-    """
-    Import ALL data from a single export JSON.
-
-    Rules:
-      - clients: do NOT duplicate if EIN or id already exists
-      - account_managers: do NOT duplicate if id already exists
-      - tasks: do NOT duplicate if id already exists
-              AND remap client_idx using client_name against current clients list
-      - match_rules: do NOT overwrite existing json files
-      - vendor_lists: overwrite
-    """
-    in_path = Path(in_path)
-    data = _read_json_file(in_path, default={})
-    if not isinstance(data, dict):
-        return {"clients_added": 0, "account_managers_added": 0, "tasks_added": 0,
-                "match_rules_added": 0, "vendor_lists_written": 0}
-
-    # --- helpers ---
-    def _norm_ein(x: str) -> str:
-        return normalize_ein_digits(str(x or ""))
-
-    def _norm_name(x: str) -> str:
-        return " ".join(tokenize(str(x or "")))
-
-    # --- existing client keys (id/ein/ssn) ---
-    existing_client_ids = set()
-    existing_client_eins = set()
-    existing_client_ssns = set()
-
-    def _norm_ssn(x: str) -> str:
-        # your project stores some individuals' SSN in ssn or (legacy) ein; normalize to last 9 digits
-        return normalize_ssn_digits(str(x or ""))
-
-    for c in clients:
-        if not isinstance(c, dict):
-            continue
-
-        cid = str(c.get("id", "")).strip()
-        if cid:
-            existing_client_ids.add(cid)
-
-        ein = _norm_ein(c.get("ein", ""))
-        if ein:
-            existing_client_eins.add(ein)
-
-        ssn = _norm_ssn(c.get("ssn", "") or c.get("ein", ""))
-        if ssn:
-            existing_client_ssns.add(ssn)
-
-    # --- import clients ---
-    clients_added = 0
-    clients_skipped_duplicates = 0
-
-    incoming_clients = data.get("clients", [])
-    if isinstance(incoming_clients, list):
-        for c in incoming_clients:
+        for c in cleaned:
             if not isinstance(c, dict):
                 continue
 
-            cid = str(c.get("id", "")).strip()
-            ein = _norm_ein(c.get("ein", ""))
-            ssn = _norm_ssn(c.get("ssn", "") or c.get("ein", ""))
+            if not selections.get("include_logs", False):
+                c["logs"] = []
 
-            # Skip if ANY identifier matches an existing client
-            if cid and cid in existing_client_ids:
-                clients_skipped_duplicates += 1
-                continue
-            if ein and ein in existing_client_eins:
-                clients_skipped_duplicates += 1
-                continue
-            if ssn and ssn in existing_client_ssns:
-                clients_skipped_duplicates += 1
-                continue
+            if not selections.get("include_trackers", False):
+                c["file_requests"] = []
+                c["annual_reminders"] = []
+                c["client_issues"] = []
 
-            clients.append(c)
-            clients_added += 1
+        payload["clients"] = cleaned
 
-            if cid:
-                existing_client_ids.add(cid)
-            if ein:
-                existing_client_eins.add(ein)
-            if ssn:
-                existing_client_ssns.add(ssn)
+        payload["account_managers"] = (
+            sql.load_account_managers_payloads()
+        )
 
+    if selections.get("tasks"):
+        payload["tasks"] = sql.load_tasks_payloads()
 
-    # Build name->idx map AFTER possibly adding clients
-    name_to_idx = {}
-    for idx, c in enumerate(clients):
-        nm = _norm_name(c.get("name", ""))
-        if nm and nm not in name_to_idx:
-            name_to_idx[nm] = idx
+    if selections.get("monthly_data"):
+        payload["monthly_state"] = (
+            sql.load_monthly_state_payload()
+        )
 
-    # --- import account managers (dedupe by (name/email/phone) + normalize to deterministic ids) ---
-    am_added = 0
-    if isinstance(data.get("account_managers"), list):
-        existing_ams = load_account_managers()
-        if not isinstance(existing_ams, list):
-            existing_ams = []
+    if selections.get("match_rules"):
+        payload["match_rules"] = sql.load_json_files(
+            "match_rules"
+        )
 
-        # Normalize existing first (adds ids + dedupes)
-        norm_existing = []
-        seen_keys = set()
-        for x in existing_ams:
-            if not isinstance(x, dict):
-                x = {"name": str(x)}
-            key = _account_manager_key(x)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            amid = str(x.get("id", "") or "").strip()
-            if not amid:
-                amid = _account_manager_id_from_key(key)
-            norm_existing.append({
-                "id": amid,
-                "name": str(x.get("name", "") or "").strip(),
-                "email": str(x.get("email", "") or "").strip(),
-                "phone": str(x.get("phone", "") or "").strip(),
-            })
+    if selections.get("vendor_lists"):
+        vendor_lists = {}
 
-        existing_ams = norm_existing
-        existing_keys = { _account_manager_key(x) for x in existing_ams if isinstance(x, dict) }
+        if VENDOR_LISTS_DIR.exists():
+            for p in sorted(VENDOR_LISTS_DIR.iterdir()):
 
-        for am in data["account_managers"]:
-            if not isinstance(am, dict):
-                continue
-
-            key = _account_manager_key(am)
-            if key in existing_keys:
-                continue
-
-            amid = str(am.get("id", "") or "").strip()
-            if not amid:
-                amid = _account_manager_id_from_key(key)
-
-            existing_ams.append({
-                "id": amid,
-                "name": str(am.get("name", "") or "").strip(),
-                "email": str(am.get("email", "") or "").strip(),
-                "phone": str(am.get("phone", "") or "").strip(),
-            })
-            existing_keys.add(key)
-            am_added += 1
-
-        save_account_managers(existing_ams)
-
-    # --- import monthly_state (safe: write if missing; else keep existing) ---
-    if isinstance(data.get("monthly_state"), dict):
-        if not load_monthly_state():
-            save_monthly_state(data["monthly_state"])
-
-    # --- import match_rules (do NOT overwrite existing) ---
-    mr_added = 0
-    match_rules = data.get("match_rules", {})
-    if isinstance(match_rules, dict):
-        MATCH_RULES_DIR.mkdir(parents=True, exist_ok=True)
-        for fname, contents in match_rules.items():
-            try:
-                fname = str(fname)
-                if not fname.lower().endswith(".json"):
+                if not p.is_file():
                     continue
-                if match_rule_exists(fname):
-                    continue  # do not overwrite
-                save_match_rule(fname, contents)
-                mr_added += 1
-            except Exception:
-                pass
 
-    # --- import vendor_lists (overwrite) ---
-    vl_written = 0
-    vendor_lists = data.get("vendor_lists", {})
-    if isinstance(vendor_lists, dict):
-        VENDOR_LISTS_DIR.mkdir(parents=True, exist_ok=True)
-        for fname, csv_text in vendor_lists.items():
-            try:
-                fname = str(fname)
-                if not fname.lower().endswith((".csv",)):
+                if p.is_symlink():
                     continue
-                dest = VENDOR_LISTS_DIR / fname
-                dest.write_text(csv_text, encoding="utf-8")
-                vl_written += 1
-            except Exception:
-                pass
 
-    # --- import tasks (remap client_idx by name) ---
-    tasks_added = 0
-    incoming_tasks = data.get("tasks", [])
-    if isinstance(incoming_tasks, list):
-        existing_tasks = load_tasks_list()
-        if not isinstance(existing_tasks, list):
-            existing_tasks = []
+                if p.suffix.lower() != ".csv":
+                    continue
 
-        existing_task_ids = {str(t.get("id", "")).strip() for t in existing_tasks if isinstance(t, dict)}
+                filename = validate_import_filename(
+                    p.name,
+                    ".csv",
+                )
 
-        for t in incoming_tasks:
-            if not isinstance(t, dict):
-                continue
+                vendor_lists[filename] = read_vendor_csv_text(p)
 
-            tid = str(t.get("id", "")).strip()
-            if tid and tid in existing_task_ids:
-                continue
+        payload["vendor_lists"] = vendor_lists
 
-            # Remap client_idx by name if present
-            client_name = str(t.get("client_name", "")).strip()
-            if client_name:
-                mapped_idx = name_to_idx.get(_norm_name(client_name))
-                if mapped_idx is not None:
-                    t["client_idx"] = mapped_idx
+    result = write_secure_export(
+        out_path,
+        payload,
+        export_password,
+    )
 
-            existing_tasks.append(t)
-            if tid:
-                existing_task_ids.add(tid)
-            tasks_added += 1
+    LOG.info(
+        "Encrypted export completed: categories=%s",
+        [
+            k for k in categories
+            if selections.get(k)
+        ],
+    )
 
-        if tasks_added > 0:
-            save_tasks_list(existing_tasks)
+    return result
 
-    return {
-        "clients_added": clients_added,
-        "clients_skipped_duplicates": clients_skipped_duplicates,
-        "account_managers_added": am_added,
-        "tasks_added": tasks_added,
-        "match_rules_added": mr_added,
-        "vendor_lists_written": vl_written,
+
+def validate_import_filename(
+    filename: str,
+    extension: str,
+) -> str:
+    from pathlib import PureWindowsPath
+
+    if not isinstance(filename, str):
+        raise ValueError("Invalid imported filename.")
+
+    if not filename or filename != filename.strip():
+        raise ValueError("Invalid imported filename.")
+
+    if filename in (".", ".."):
+        raise ValueError("Invalid imported filename.")
+
+    if any(ch in filename for ch in '<>:"/\\|?*'):
+        raise ValueError(
+            "Imported filename contains prohibited characters."
+        )
+
+    if any(ord(ch) < 32 for ch in filename):
+        raise ValueError(
+            "Imported filename contains control characters."
+        )
+
+    if filename.endswith((".", " ")):
+        raise ValueError("Invalid filename ending.")
+
+    path = PureWindowsPath(filename)
+
+    if path.is_absolute() or path.drive:
+        raise ValueError(
+            "Absolute import paths are prohibited."
+        )
+
+    if path.is_reserved():
+        raise ValueError(
+            "Reserved filenames are prohibited."
+        )
+
+    if path.suffix.lower() != extension.lower():
+        raise ValueError(
+            "Unexpected imported file extension."
+        )
+
+    return filename
+
+
+def validate_import_payload(data: dict) -> None:
+    if not isinstance(data, dict):
+        raise ValueError("Invalid export contents.")
+
+    if data.get("version") != 1:
+        raise ValueError("Unsupported export version.")
+
+    for key in (
+        "clients",
+        "account_managers",
+        "tasks",
+    ):
+        if key not in data:
+            continue
+
+        records = data[key]
+
+        if not isinstance(records, list):
+            raise ValueError(
+                f"Invalid record collection: {key}"
+            )
+
+        if any(
+            not isinstance(record, dict)
+            for record in records
+        ):
+            raise ValueError(
+                f"Invalid record in collection: {key}"
+            )
+
+    for key in (
+        "monthly_state",
+        "match_rules",
+        "vendor_lists",
+    ):
+        if key in data and not isinstance(
+            data[key], dict
+        ):
+            raise ValueError(
+                f"Invalid data section: {key}"
+            )
+
+    for filename in data.get("match_rules", {}):
+        validate_import_filename(filename, ".json")
+
+    for filename, content in data.get(
+        "vendor_lists", {}
+    ).items():
+        validate_import_filename(filename, ".csv")
+
+        if not isinstance(content, str):
+            raise ValueError(
+                "Invalid vendor list contents."
+            )
+
+        destination = VENDOR_LISTS_DIR / filename
+
+        if destination.is_symlink():
+            raise ValueError(
+                "Import into symbolic links is prohibited."
+            )
+
+        if (
+            destination.resolve().parent
+            != VENDOR_LISTS_DIR.resolve()
+        ):
+            raise ValueError(
+                "Invalid vendor list destination."
+            )
+
+def read_vendor_csv_text(path: Path) -> str:
+    """
+    Read vendor CSV files using supported encodings.
+
+    Never silently discard or replace characters.
+    """
+
+    path = Path(path)
+    raw = path.read_bytes()
+
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+
+    encodings = (
+        "utf-8-sig",
+        "cp949",
+        "cp1252",
+    )
+
+    for encoding in encodings:
+        try:
+            contents = raw.decode(encoding)
+
+            LOG.info(
+                "Vendor CSV decoded successfully: encoding=%s",
+                encoding,
+            )
+
+            return contents
+
+        except UnicodeDecodeError:
+            continue
+
+    LOG.error(
+        "Vendor CSV could not be decoded using supported encodings."
+    )
+
+    raise ValueError(
+        "A vendor CSV file uses an unsupported encoding. "
+        "Convert the file to UTF-8 before exporting."
+    )
+
+def _import_normalize_name(value) -> str:
+    return " ".join(
+        str(value or "").strip().casefold().split()
+    )
+
+
+def _import_client_identity(client: dict) -> set[str]:
+    """
+    Return stable identifiers for a client.
+
+    EIN and SSN are treated as separate identity types.
+    """
+
+    keys = set()
+
+    client_id = str(
+        client.get("id") or ""
+    ).strip()
+
+    if client_id:
+        keys.add(f"id:{client_id}")
+
+    entity_type = str(
+        client.get("entity_type") or ""
+    ).strip().casefold()
+
+    is_individual = (
+        bool(client.get("is_individual"))
+        or entity_type == "individual"
+    )
+
+    if is_individual:
+
+        ssn = normalize_ssn_digits(
+            str(
+                client.get("ssn")
+                or client.get("ein")
+                or ""
+            )
+        )
+
+        if ssn and len(ssn) == 9:
+            keys.add(f"ssn:{ssn}")
+
+    else:
+
+        ein = normalize_ein_digits(
+            str(client.get("ein") or "")
+        )
+
+        if ein and len(ein) == 9:
+            keys.add(f"ein:{ein}")
+
+    return keys
+
+
+def _build_import_client_indexes(
+    clients: list[dict],
+) -> tuple[dict, dict]:
+
+    identity_index = {}
+    name_index = {}
+
+    for idx, client in enumerate(clients):
+
+        for key in _import_client_identity(client):
+
+            identity_index.setdefault(
+                key, set()
+            ).add(idx)
+
+        name = _import_normalize_name(
+            client.get("name")
+        )
+
+        if name:
+
+            name_index.setdefault(
+                name, set()
+            ).add(idx)
+
+    return identity_index, name_index
+
+
+def _resolve_import_task_client(
+    task: dict,
+    clients: list[dict],
+    identity_index: dict,
+    name_index: dict,
+) -> int:
+    """
+    Resolve a task to a client without trusting the
+    original exported client_idx.
+    """
+
+    client_id = str(
+        task.get("client_id") or ""
+    ).strip()
+
+    matches = set()
+
+    if client_id:
+
+        if client_id.startswith(
+            ("ein:", "ssn:")
+        ):
+
+            prefix, value = client_id.split(
+                ":", 1
+            )
+
+            digits = (
+                normalize_ein_digits(value)
+                if prefix == "ein"
+                else normalize_ssn_digits(value)
+            )
+
+            if digits and len(digits) == 9:
+
+                matches.update(
+                    identity_index.get(
+                        f"{prefix}:{digits}",
+                        set(),
+                    )
+                )
+
+        else:
+
+            raw_id = client_id
+
+            if raw_id.startswith("client:"):
+                raw_id = raw_id.split(
+                    ":", 1
+                )[1]
+
+            matches.update(
+                identity_index.get(
+                    f"id:{raw_id}",
+                    set(),
+                )
+            )
+
+            if not matches:
+
+                digits = "".join(
+                    ch for ch in raw_id
+                    if ch.isdigit()
+                )
+
+                valid_tax_format = all(
+                    ch.isdigit()
+                    or ch in "- "
+                    for ch in raw_id
+                )
+
+                if (
+                    valid_tax_format
+                    and len(digits) == 9
+                ):
+
+                    matches.update(
+                        identity_index.get(
+                            f"ein:{digits}",
+                            set(),
+                        )
+                    )
+
+                    matches.update(
+                        identity_index.get(
+                            f"ssn:{digits}",
+                            set(),
+                        )
+                    )
+
+        if not matches:
+
+            raise TransactionalImportError(
+                "An imported task references "
+                "an unknown client identifier."
+            )
+
+    else:
+
+        client_name = _import_normalize_name(
+            task.get("client_name")
+        )
+
+        if client_name:
+
+            matches.update(
+                name_index.get(
+                    client_name,
+                    set(),
+                )
+            )
+
+    if len(matches) != 1:
+
+        raise TransactionalImportError(
+            "An imported task could not be "
+            "associated with exactly one client."
+        )
+
+    return next(iter(matches))
+
+def _merge_import_clients(
+    existing: list[dict],
+    incoming: list[dict],
+    stats: dict,
+) -> list[dict]:
+
+    result = copy.deepcopy(existing)
+
+    identity_index, _ = (
+        _build_import_client_indexes(result)
+    )
+
+    for source in incoming:
+
+        client = copy.deepcopy(source)
+
+        keys = _import_client_identity(client)
+
+        if not keys:
+
+            raise TransactionalImportError(
+                "An imported client has no stable "
+                "identifier."
+            )
+
+        matches = set()
+
+        for key in keys:
+
+            matches.update(
+                identity_index.get(
+                    key, set()
+                )
+            )
+
+        if len(matches) > 1:
+
+            raise TransactionalImportError(
+                "Conflicting client identifiers "
+                "were detected."
+            )
+
+        if matches:
+
+            idx = next(iter(matches))
+
+            existing_client = result[idx]
+
+            existing_keys = (
+                _import_client_identity(
+                    existing_client
+                )
+            )
+
+            for prefix in (
+                "id:",
+                "ein:",
+                "ssn:",
+            ):
+
+                old_values = {
+                    k for k in existing_keys
+                    if k.startswith(prefix)
+                }
+
+                new_values = {
+                    k for k in keys
+                    if k.startswith(prefix)
+                }
+
+                if (
+                    old_values
+                    and new_values
+                    and old_values != new_values
+                ):
+
+                    raise TransactionalImportError(
+                        "Conflicting identifiers "
+                        "for an existing client."
+                    )
+
+            stats[
+                "clients_skipped_duplicates"
+            ] += 1
+
+            continue
+
+        idx = len(result)
+
+        result.append(client)
+
+        for key in keys:
+
+            identity_index.setdefault(
+                key, set()
+            ).add(idx)
+
+        stats["clients_added"] += 1
+
+    return result
+
+def _merge_import_tasks(
+    existing: list[dict],
+    incoming: list[dict],
+    clients: list[dict],
+    stats: dict,
+) -> list[dict]:
+
+    result = copy.deepcopy(existing)
+
+    identity_index, name_index = (
+        _build_import_client_indexes(clients)
+    )
+
+    existing_tasks = {}
+
+    for task in result:
+
+        tid = str(
+            task.get("id") or ""
+        ).strip()
+
+        if not tid:
+            continue
+
+        if tid in existing_tasks:
+
+            raise TransactionalImportError(
+                "Duplicate task identifiers "
+                "exist in the database."
+            )
+
+        existing_tasks[tid] = task
+
+    for source in incoming:
+
+        task = copy.deepcopy(source)
+
+        tid = str(
+            task.get("id") or ""
+        ).strip()
+
+        if not tid:
+
+            raise TransactionalImportError(
+                "An imported task has no "
+                "stable task identifier."
+            )
+
+        completed = task.get(
+            "completed", []
+        )
+
+        if not isinstance(completed, list):
+
+            raise TransactionalImportError(
+                "Invalid task completion history."
+            )
+
+        idx = _resolve_import_task_client(
+            task,
+            clients,
+            identity_index,
+            name_index,
+        )
+
+        client = clients[idx]
+
+        task["client_idx"] = idx
+
+        task["client_name"] = str(
+            client.get("name") or ""
+        )
+
+        identity = _import_client_identity(
+            client
+        )
+
+        tax_ids = sorted(
+            k.split(":", 1)[1]
+            for k in identity
+            if k.startswith(
+                ("ein:", "ssn:")
+            )
+        )
+
+        if tax_ids:
+
+            task["client_id"] = tax_ids[0]
+
+        elif client.get("id"):
+
+            task["client_id"] = str(
+                client["id"]
+            )
+
+        if tid in existing_tasks:
+
+            old_task = existing_tasks[tid]
+
+            old_idx = (
+                _resolve_import_task_client(
+                    old_task,
+                    clients,
+                    identity_index,
+                    name_index,
+                )
+            )
+
+            if old_idx != idx:
+
+                raise TransactionalImportError(
+                    "A duplicate task identifier "
+                    "references a different client."
+                )
+
+            old_comparable = copy.deepcopy(
+                old_task
+            )
+
+            new_comparable = copy.deepcopy(
+                task
+            )
+
+            for record in (
+                old_comparable,
+                new_comparable,
+            ):
+
+                record.pop("client_idx", None)
+                record.pop("client_name", None)
+                record.pop("client_id", None)
+
+            if old_comparable != new_comparable:
+
+                raise TransactionalImportError(
+                    "An existing task differs from "
+                    "the imported task. Import "
+                    "cancelled to protect task history."
+                )
+
+            stats[
+                "tasks_skipped_duplicates"
+            ] += 1
+
+            continue
+
+        result.append(task)
+
+        existing_tasks[tid] = task
+
+        stats["tasks_added"] += 1
+
+    return result
+
+def _merge_import_account_managers(
+    existing: list[dict],
+    incoming: list[dict],
+    stats: dict,
+) -> list[dict]:
+
+    result = copy.deepcopy(existing)
+
+    existing_keys = {
+        _account_manager_key(am)
+        for am in result
     }
+
+    existing_ids = {
+        str(am.get("id") or "").strip():
+            _account_manager_key(am)
+        for am in result
+        if am.get("id")
+    }
+
+    for source in incoming:
+
+        manager = copy.deepcopy(source)
+
+        key = _account_manager_key(
+            manager
+        )
+
+        manager_id = str(
+            manager.get("id") or ""
+        ).strip()
+
+        if not manager_id:
+
+            manager_id = (
+                _account_manager_id_from_key(
+                    key
+                )
+            )
+
+        if (
+            manager_id in existing_ids
+            and existing_ids[manager_id] != key
+        ):
+
+            raise TransactionalImportError(
+                "Conflicting account manager "
+                "identifiers were detected."
+            )
+
+        if key in existing_keys:
+
+            stats[
+                "account_managers_skipped"
+            ] += 1
+
+            continue
+
+        manager["id"] = manager_id
+
+        result.append(manager)
+
+        existing_keys.add(key)
+        existing_ids[manager_id] = key
+
+        stats[
+            "account_managers_added"
+        ] += 1
+
+    return result
+
+def import_all_from_json(
+    in_path: Path,
+    clients: list[dict],
+    *,
+    database_password: str,
+    export_password: str,
+    confirm_import=None,
+) -> dict | None:
+    """
+    Import encrypted Vertex data atomically.
+
+    Guarantees:
+    - Authenticate before creating a backup.
+    - Decrypt the export only once.
+    - Prepare imported records in memory.
+    - Use a single SQLCipher transaction.
+    - Never overwrite existing client records.
+    - Update application memory only after commit.
+    """
+
+    try:
+
+        from vertex.utils.secure_export import (
+            read_secure_export,
+        )
+
+    except ModuleNotFoundError as exc:
+
+        if exc.name not in (
+            "vertex",
+            "vertex.utils",
+            "vertex.utils.secure_export",
+        ):
+            raise
+
+        from utils.secure_export import (
+            read_secure_export,
+        )
+
+    # 1. Authenticate the destination database.
+
+    require_export_authorization(
+        database_password
+    )
+
+    sql = require_encrypted_database()
+
+    # 2. Authenticate and decrypt the export.
+
+    data = read_secure_export(
+        Path(in_path),
+        export_password,
+    )
+
+    validate_import_payload(data)
+
+    # Vendor files are not yet part of the SQL database.
+    # Never perform a partially transactional import.
+
+    if data.get("vendor_lists"):
+
+        raise TransactionalImportError(
+            "This export contains vendor lists.\n\n"
+            "Transactional vendor imports are "
+            "not supported yet.\n\n"
+            "Create an export without vendor lists "
+            "and try again. No records were imported."
+        )
+
+    supported_sections = {
+        "clients",
+        "account_managers",
+        "tasks",
+        "monthly_state",
+        "match_rules",
+    }
+
+    if not supported_sections.intersection(
+        data.keys()
+    ):
+
+        raise TransactionalImportError(
+            "The export contains no supported "
+            "data categories."
+        )
+
+    # 3. Preview the authenticated contents.
+
+    preview = {
+        "clients": len(
+            data.get("clients", [])
+        ),
+        "account_managers": len(
+            data.get("account_managers", [])
+        ),
+        "tasks": len(
+            data.get("tasks", [])
+        ),
+        "monthly_state": bool(
+            data.get("monthly_state")
+        ),
+        "match_rules": len(
+            data.get("match_rules", {})
+        ),
+    }
+
+    if confirm_import is not None:
+
+        if not confirm_import(preview):
+            return None
+
+    stats = {
+        "clients_added": 0,
+        "clients_skipped_duplicates": 0,
+        "account_managers_added": 0,
+        "account_managers_skipped": 0,
+        "tasks_added": 0,
+        "tasks_skipped_duplicates": 0,
+        "monthly_state_imported": False,
+        "monthly_state_skipped": False,
+        "match_rules_added": 0,
+        "match_rules_skipped": 0,
+        "vendor_lists_written": 0,
+        "backup_created": False,
+    }
+
+    changed_sections = set()
+
+    committed_clients = None
+
+    # 4. Acquire one write transaction.
+
+    with sql.import_transaction() as conn:
+
+        snapshot = sql.read_import_snapshot(
+            conn
+        )
+
+        # 5. Prepare merged clients.
+
+        if "clients" in data:
+
+            snapshot["clients"] = (
+                _merge_import_clients(
+                    snapshot["clients"],
+                    data["clients"],
+                    stats,
+                )
+            )
+
+            if stats["clients_added"]:
+
+                changed_sections.add(
+                    "clients"
+                )
+
+        # 6. Prepare account managers.
+
+        if "account_managers" in data:
+
+            snapshot["account_managers"] = (
+                _merge_import_account_managers(
+                    snapshot[
+                        "account_managers"
+                    ],
+                    data[
+                        "account_managers"
+                    ],
+                    stats,
+                )
+            )
+
+            if stats[
+                "account_managers_added"
+            ]:
+
+                changed_sections.add(
+                    "account_managers"
+                )
+
+        # 7. Prepare tasks.
+
+        if "tasks" in data:
+
+            snapshot["tasks"] = (
+                _merge_import_tasks(
+                    snapshot["tasks"],
+                    data["tasks"],
+                    snapshot["clients"],
+                    stats,
+                )
+            )
+
+            if stats["tasks_added"]:
+
+                changed_sections.add(
+                    "tasks"
+                )
+
+        # 8. Prepare monthly data.
+
+        incoming_monthly = data.get(
+            "monthly_state"
+        )
+
+        if incoming_monthly:
+
+            if not snapshot["monthly_state"]:
+
+                snapshot["monthly_state"] = (
+                    copy.deepcopy(
+                        incoming_monthly
+                    )
+                )
+
+                changed_sections.add(
+                    "monthly_state"
+                )
+
+                stats[
+                    "monthly_state_imported"
+                ] = True
+
+            else:
+
+                stats[
+                    "monthly_state_skipped"
+                ] = True
+
+        # 9. Prepare match rules.
+
+        existing_rule_names = {
+            name.casefold()
+            for name in snapshot[
+                "match_rules"
+            ]
+        }
+
+        for filename, contents in (
+            data.get(
+                "match_rules", {}
+            ).items()
+        ):
+
+            filename = (
+                validate_import_filename(
+                    filename,
+                    ".json",
+                )
+            )
+
+            normalized_name = (
+                filename.casefold()
+            )
+
+            if normalized_name in (
+                existing_rule_names
+            ):
+
+                stats[
+                    "match_rules_skipped"
+                ] += 1
+
+                continue
+
+            snapshot["match_rules"][
+                filename
+            ] = copy.deepcopy(contents)
+
+            existing_rule_names.add(
+                normalized_name
+            )
+
+            stats[
+                "match_rules_added"
+            ] += 1
+
+        if stats["match_rules_added"]:
+
+            changed_sections.add(
+                "match_rules"
+            )
+
+        # Prepare UI data before committing.
+        # If normalization fails, nothing is saved.
+
+        committed_clients = (
+            _clients_from_raw_list(
+                copy.deepcopy(
+                    snapshot["clients"]
+                )
+            )
+        )
+
+        # 10. Only create a backup if something
+        # will actually change.
+
+        if changed_sections:
+
+            backup = sql.backup_db(
+                force=True,
+                protected=True,
+            )
+
+            if backup is None:
+
+                raise TransactionalImportError(
+                    "Could not create a verified "
+                    "pre-import backup."
+                )
+
+            stats["backup_created"] = True
+
+            # 11. Write all changed categories
+            # through the SAME connection.
+
+            sql.write_import_snapshot(
+                conn,
+                snapshot,
+                changed_sections,
+            )
+
+        # _connect() commits when this block
+        # exits successfully.
+        #
+        # Any exception triggers rollback.
+
+    # 12. Update UI memory only after commit.
+
+    clients[:] = committed_clients
+
+    LOG.info(
+        "Transactional import committed: "
+        "clients=%s managers=%s tasks=%s "
+        "match_rules=%s monthly=%s",
+        stats["clients_added"],
+        stats["account_managers_added"],
+        stats["tasks_added"],
+        stats["match_rules_added"],
+        stats["monthly_state_imported"],
+    )
+
+    return stats
