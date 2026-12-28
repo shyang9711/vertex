@@ -1232,14 +1232,41 @@ def _import_normalize_name(value) -> str:
     )
 
 
-def _import_client_identity(client: dict) -> set[str]:
+def _import_client_identity(
+    client: dict,
+) -> set[str]:
     """
-    Return stable identifiers for a client.
+    Return client identity keys.
 
-    EIN and SSN are treated as separate identity types.
+    Permanent UUIDs are independent of legacy IDs
+    and business tax identifiers.
     """
+
+    try:
+        from vertex.utils.helpers import (
+            validate_client_uid,
+        )
+    except ModuleNotFoundError:
+        from utils.helpers import (
+            validate_client_uid,
+        )
 
     keys = set()
+
+    uid = client.get("uid")
+
+    if uid is not None and uid != "":
+
+        try:
+            uid = validate_client_uid(uid)
+
+        except ValueError as exc:
+
+            raise TransactionalImportError(
+                "An imported client has an invalid UUID."
+            ) from exc
+
+        keys.add(f"uid:{uid}")
 
     client_id = str(
         client.get("id") or ""
@@ -1309,16 +1336,45 @@ def _build_import_client_indexes(
 
     return identity_index, name_index
 
+def _is_standalone_import_task(task: dict) -> bool:
+    """
+    A standalone task has no explicit client ID
+    or client index.
+
+    client_name may still contain a descriptive label
+    for an external organization or personal task.
+    """
+
+    client_id = str(
+        task.get("client_id") or ""
+    ).strip()
+
+    client_idx = task.get("client_idx")
+
+    return (
+        not client_id
+        and client_idx is None
+    )
 
 def _resolve_import_task_client(
     task: dict,
     clients: list[dict],
     identity_index: dict,
     name_index: dict,
-) -> int:
+) -> int | None:
     """
-    Resolve a task to a client without trusting the
-    original exported client_idx.
+    Resolve a task to a registered client.
+
+    Returns:
+        int:
+            Verified client index.
+
+        None:
+            Standalone task without a registered client.
+
+    Raises:
+        TransactionalImportError:
+            Invalid or ambiguous client association.
     """
 
     client_id = str(
@@ -1422,6 +1478,16 @@ def _resolve_import_task_client(
                 )
             )
 
+        # No registered client association:
+        # preserve standalone tasks.
+
+        if (
+            not matches
+            and _is_standalone_import_task(task)
+        ):
+
+            return None
+
     if len(matches) != 1:
 
         raise TransactionalImportError(
@@ -1437,7 +1503,25 @@ def _merge_import_clients(
     stats: dict,
 ) -> list[dict]:
 
+    try:
+        from vertex.utils.helpers import (
+            generate_client_uid,
+            validate_client_uids,
+        )
+    except ModuleNotFoundError:
+        from utils.helpers import (
+            generate_client_uid,
+            validate_client_uids,
+        )
+
     result = copy.deepcopy(existing)
+
+    validate_client_uids(result)
+
+    validate_client_uids(
+        incoming,
+        allow_missing=True,
+    )
 
     identity_index, _ = (
         _build_import_client_indexes(result)
@@ -1453,7 +1537,8 @@ def _merge_import_clients(
 
             raise TransactionalImportError(
                 "An imported client has no stable "
-                "identifier."
+                "identifier. Legacy records without "
+                "identifiers require manual review."
             )
 
         matches = set()
@@ -1462,7 +1547,8 @@ def _merge_import_clients(
 
             matches.update(
                 identity_index.get(
-                    key, set()
+                    key,
+                    set(),
                 )
             )
 
@@ -1486,19 +1572,22 @@ def _merge_import_clients(
             )
 
             for prefix in (
+                "uid:",
                 "id:",
                 "ein:",
                 "ssn:",
             ):
 
                 old_values = {
-                    k for k in existing_keys
-                    if k.startswith(prefix)
+                    key
+                    for key in existing_keys
+                    if key.startswith(prefix)
                 }
 
                 new_values = {
-                    k for k in keys
-                    if k.startswith(prefix)
+                    key
+                    for key in keys
+                    if key.startswith(prefix)
                 }
 
                 if (
@@ -1518,6 +1607,21 @@ def _merge_import_clients(
 
             continue
 
+        # An older export may not contain UUIDs.
+        # Assign a permanent UUID only when adding
+        # a verified new record.
+
+        if not client.get("uid"):
+
+            uid = generate_client_uid()
+
+            while f"uid:{uid}" in identity_index:
+                uid = generate_client_uid()
+
+            client["uid"] = uid
+
+        keys = _import_client_identity(client)
+
         idx = len(result)
 
         result.append(client)
@@ -1525,10 +1629,13 @@ def _merge_import_clients(
         for key in keys:
 
             identity_index.setdefault(
-                key, set()
+                key,
+                set(),
             ).add(idx)
 
         stats["clients_added"] += 1
+
+    validate_client_uids(result)
 
     return result
 
@@ -1546,6 +1653,11 @@ def _merge_import_tasks(
     )
 
     existing_tasks = {}
+
+    stats.setdefault(
+        "standalone_tasks_added",
+        0,
+    )
 
     for task in result:
 
@@ -1597,47 +1709,62 @@ def _merge_import_tasks(
             name_index,
         )
 
-        client = clients[idx]
+        is_standalone = idx is None
 
-        task["client_idx"] = idx
+        if is_standalone:
 
-        task["client_name"] = str(
-            client.get("name") or ""
-        )
+            # Preserve the original descriptive
+            # client_name without creating a
+            # fake registered client.
 
-        identity = _import_client_identity(
-            client
-        )
+            task["client_idx"] = None
 
-        tax_ids = sorted(
-            k.split(":", 1)[1]
-            for k in identity
-            if k.startswith(
-                ("ein:", "ssn:")
+            task.pop(
+                "client_id",
+                None,
             )
-        )
 
-        if tax_ids:
+        else:
 
-            task["client_id"] = tax_ids[0]
+            client = clients[idx]
 
-        elif client.get("id"):
+            task["client_idx"] = idx
 
-            task["client_id"] = str(
-                client["id"]
+            task["client_name"] = str(
+                client.get("name") or ""
             )
+
+            identity = _import_client_identity(
+                client
+            )
+
+            tax_ids = sorted(
+                k.split(":", 1)[1]
+                for k in identity
+                if k.startswith(
+                    ("ein:", "ssn:")
+                )
+            )
+
+            if tax_ids:
+
+                task["client_id"] = tax_ids[0]
+
+            elif client.get("id"):
+
+                task["client_id"] = str(
+                    client["id"]
+                )
 
         if tid in existing_tasks:
 
             old_task = existing_tasks[tid]
 
-            old_idx = (
-                _resolve_import_task_client(
-                    old_task,
-                    clients,
-                    identity_index,
-                    name_index,
-                )
+            old_idx = _resolve_import_task_client(
+                old_task,
+                clients,
+                identity_index,
+                name_index,
             )
 
             if old_idx != idx:
@@ -1660,9 +1787,29 @@ def _merge_import_tasks(
                 new_comparable,
             ):
 
-                record.pop("client_idx", None)
-                record.pop("client_name", None)
-                record.pop("client_id", None)
+                record.pop(
+                    "client_idx",
+                    None,
+                )
+
+                record.pop(
+                    "client_id",
+                    None,
+                )
+
+                # For registered clients, the name
+                # is derived from the client record.
+                #
+                # For standalone tasks, client_name
+                # is meaningful descriptive data
+                # and must be preserved.
+
+                if not is_standalone:
+
+                    record.pop(
+                        "client_name",
+                        None,
+                    )
 
             if old_comparable != new_comparable:
 
@@ -1683,6 +1830,12 @@ def _merge_import_tasks(
         existing_tasks[tid] = task
 
         stats["tasks_added"] += 1
+
+        if is_standalone:
+
+            stats[
+                "standalone_tasks_added"
+            ] += 1
 
     return result
 

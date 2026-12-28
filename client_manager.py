@@ -316,6 +316,17 @@ class App(ttk.Frame):
         self.pack(fill="both", expand=True)
         self.log = get_logger("client_manager")
         self.log.info("App init")
+        self.log.info(
+            "Runtime: executable=%s frozen=%s source=%s",
+            sys.executable,
+            getattr(sys, "frozen", False),
+            Path(__file__).resolve(),
+        )
+
+        self.log.info(
+            "Database path: %s",
+            DB_FILE.resolve(),
+        )
         self.root = master
 
         try:
@@ -350,7 +361,12 @@ class App(ttk.Frame):
         _t_migrate = _time.perf_counter()
         self.items: List[Dict[str, Any]] = load_clients(self._data_file_path)
         _t_load = _time.perf_counter()
-        self.log.info("load: read %s clients from %s", len(self.items), self._data_file_path)
+
+        self.log.info(
+            "Database load: %s clients from %s",
+            len(self.items),
+            DB_FILE.resolve(),
+        )
         # Ensure back-links (e.g. Chris Lim gets relations when others point to him), then persist so clients.json is updated
         # Pass self.log so sync debug lines go to app log (works in .exe when "sync" logger may be missing)
         sync_updated = sync_inverse_relations(self.items, log=self.log)
@@ -2881,11 +2897,6 @@ class App(ttk.Frame):
 
             error_type = type(exc).__name__
 
-            self.log.warning(
-                "Transactional import failed: %s",
-                error_type,
-            )
-
             if error_type in (
                 "SecureExportError",
                 "TransactionalImportError",
@@ -2893,14 +2904,22 @@ class App(ttk.Frame):
 
                 error_message = str(exc)
 
+                self.log.warning(
+                    "Transactional import rejected: %s | %s",
+                    error_type,
+                    error_message.replace("\n", " "),
+                )
+
             else:
 
+                self.log.error(
+                    "Transactional import failed: %s",
+                    error_type,
+                )
+
                 error_message = (
-                    "The import could not be "
-                    "completed.\n\n"
-
+                    "The import could not be completed.\n\n"
                     f"Error type: {error_type}\n\n"
-
                     "Restart Vertex and verify the "
                     "database before retrying."
                 )

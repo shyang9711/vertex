@@ -15,11 +15,6 @@ try:
 except ModuleNotFoundError:
     from utils.app_logging import get_logger
 
-try:
-    from vertex.utils.io import backup_file, latest_valid_backup
-except ModuleNotFoundError:
-    from utils.io import backup_file, latest_valid_backup
-
 WEEKDAY_NAMES = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"]
 WD_NAME_TO_INT = {name: i for i, name in enumerate(WEEKDAY_NAMES)}
 DUE_DATE = 3  # highlight window (used by UI, but harmless here)
@@ -229,70 +224,232 @@ class TasksStore:
         self.load()
 
     # ---------- persistence ----------
-    def load(self) -> None:
-        try:
-            try:
-                from vertex.utils.io import load_tasks_list
-            except ModuleNotFoundError:
-                from utils.io import load_tasks_list
-            data = load_tasks_list(self.path)
-        except Exception:
-            # Missing/corrupt tasks.json: try to recover from newest valid backup.
-            data = []
-            bak = latest_valid_backup(self.path)
-            if bak is not None:
-                try:
-                    data = json.loads(bak.read_text(encoding="utf-8"))
-                    LOG.warning("tasks.json unreadable; recovered from backup: %s", bak)
-                except Exception:
-                    data = []
-        try:
-            from utils.helpers import heal_task_client_id
-        except ModuleNotFoundError:
-            from vertex.utils.helpers import heal_task_client_id
+    @staticmethod
+    def _validate_task_records(
+        tasks: list,
+        *,
+        allow_legacy: bool = False,
+    ) -> None:
+        """
+        Validate task identifiers, history and ownership.
 
-        name_to_idx: Dict[str, int] = {}
-        if self.app:
-            for i, c in enumerate(getattr(self.app, "items", []) or []):
-                n = (c.get("name") or "").strip()
-                if n and n not in name_to_idx:
-                    name_to_idx[n] = i
-        clients = list(getattr(self.app, "items", []) or []) if self.app else []
-        healed = False
-        # normalize
-        for t in data:
-            t.setdefault("id", str(uuid.uuid4()))
-            t["kind"] = str(t.get("kind", "OTHER")).upper()
-            t.setdefault("recurrence", {"freq": "one-off"})
-            t.setdefault("effective_from", "")
-            t.setdefault("completed", [])
-            t.setdefault("cancelled", [])
-            t.setdefault("is_enabled", True)
-            # new pause / resume fields
-            t.setdefault("is_paused", False)
-            t.setdefault("pause_from", "")
-            t.setdefault("resume_from", "")
-            if t.get("client_idx") is None and t.get("client_name"):
-                t["client_idx"] = name_to_idx.get((t.get("client_name") or "").strip())
-            if clients and heal_task_client_id(t, clients):
-                healed = True
+        Legacy records are temporarily permitted until
+        the permanent ownership migration is activated.
+
+        This method never modifies the records.
+        """
+
+        try:
+            from vertex.utils.helpers import (
+                validate_client_uid,
+            )
+        except ModuleNotFoundError:
+            from utils.helpers import (
+                validate_client_uid,
+            )
+
+        if not isinstance(tasks, list):
+            raise TypeError(
+                "Tasks must be a list."
+            )
+
+        seen_ids = set()
+
+        for index, task in enumerate(tasks):
+
+            if not isinstance(task, dict):
+                raise ValueError(
+                    f"Invalid task at index {index}."
+                )
+
+            task_id = task.get("id")
+
+            if (
+                not isinstance(task_id, str)
+                or not task_id.strip()
+            ):
+
+                raise ValueError(
+                    f"Missing task identifier at index {index}."
+                )
+
+            if task_id in seen_ids:
+
+                raise ValueError(
+                    f"Duplicate task identifier at index {index}."
+                )
+
+            seen_ids.add(task_id)
+
+            for field_name in (
+                "completed",
+                "cancelled",
+            ):
+
+                history = task.get(
+                    field_name,
+                    [],
+                )
+
+                if not isinstance(history, list):
+
+                    raise ValueError(
+                        f"Invalid {field_name} history "
+                        f"at task index {index}."
+                    )
+
+            recurrence = task.get(
+                "recurrence",
+                {},
+            )
+
+            if not isinstance(recurrence, dict):
+
+                raise ValueError(
+                    f"Invalid recurrence at task index {index}."
+                )
+
+            has_association = (
+                "association_type" in task
+            )
+
+            has_uid = (
+                "client_uid" in task
+            )
+
+            if not has_association and not has_uid:
+
+                if allow_legacy:
+                    continue
+
+                raise ValueError(
+                    f"Legacy task ownership at index {index}."
+                )
+
+            if not has_association or not has_uid:
+
+                raise ValueError(
+                    f"Incomplete task ownership at index {index}."
+                )
+
+            association = task["association_type"]
+
+            client_uid = task["client_uid"]
+
+            if association == "client":
+
+                validate_client_uid(
+                    client_uid
+                )
+
+            elif association == "standalone":
+
+                if client_uid is not None:
+
+                    raise ValueError(
+                        "Standalone tasks cannot have "
+                        "a client UUID."
+                    )
+
+            elif association == "orphaned":
+
+                if client_uid is not None:
+
+                    validate_client_uid(
+                        client_uid
+                    )
+
+            else:
+
+                raise ValueError(
+                    f"Invalid association type at index {index}."
+                )
+
+    def load(self) -> None:
+        """
+        Load tasks exclusively from the encrypted database.
+
+        Loading must never:
+        - Fall back to plaintext storage.
+        - Generate replacement task identifiers.
+        - Infer ownership from names or list indices.
+        - Automatically modify persisted task associations.
+        """
+
+        try:
+            from vertex.utils.io import load_tasks_list
+        except ModuleNotFoundError:
+            from utils.io import load_tasks_list
+
+        data = load_tasks_list(self.path)
+
+        if not isinstance(data, list):
+            raise RuntimeError(
+                "Invalid task data in encrypted database."
+            )
+
+        self._validate_task_records(
+            data,
+            allow_legacy=True,
+        )
+
+        # Preserve the original records until the entire
+        # encrypted database read has succeeded.
+
+        for task in data:
+
+            task["kind"] = str(
+                task.get("kind", "OTHER")
+            ).upper()
+
+            task.setdefault(
+                "recurrence",
+                {"freq": "one-off"},
+            )
+
+            task.setdefault("effective_from", "")
+            task.setdefault("completed", [])
+            task.setdefault("cancelled", [])
+            task.setdefault("is_enabled", True)
+
+            task.setdefault("is_paused", False)
+            task.setdefault("pause_from", "")
+            task.setdefault("resume_from", "")
+
         self.tasks = data
-        if healed:
-            try:
-                self.save()
-            except Exception:
-                LOG.exception("failed to persist healed task client_id values")
+
+        LOG.info(
+            "Encrypted task records loaded: %d",
+            len(self.tasks),
+        )
 
     def save(self) -> None:
+        """
+        Save validated tasks to the encrypted database.
+
+        Legacy task records remain temporarily supported
+        until the UUID ownership migration is activated.
+        """
+
         try:
-            try:
-                from vertex.utils.io import save_tasks_list
-            except ModuleNotFoundError:
-                from utils.io import save_tasks_list
-            save_tasks_list(self.tasks, self.path)
-        except Exception:
-            # surface errors in UI callers; here we just raise
-            raise
+            from vertex.utils.io import save_tasks_list
+        except ModuleNotFoundError:
+            from utils.io import save_tasks_list
+
+        self._validate_task_records(
+            self.tasks,
+            allow_legacy=True,
+        )
+
+        save_tasks_list(
+            self.tasks,
+            self.path,
+        )
+
+        LOG.info(
+            "Encrypted task records saved: %d",
+            len(self.tasks),
+        )
 
     # ---------- recurrence ----------
     def occurs_on(self, task: Dict[str, Any], day: _dt.date) -> bool:

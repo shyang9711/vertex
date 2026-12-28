@@ -57,7 +57,13 @@ class ClientDialog(tk.Toplevel):
 
         # Make a deep copy to avoid mutations from migration functions
         import copy
+
+        # Capture the dialog mode before any normalization
+        # or migration modifies the initial dictionary.
+        self._creating_new_client = initial is None
+
         self._initial = copy.deepcopy(initial or {})
+
         init = self._initial
         
         # Debug logging
@@ -917,74 +923,34 @@ class ClientDialog(tk.Toplevel):
         return ""
 
     def _is_new_client(self) -> bool:
-        # New client = no persisted id in initial
-        init_id = str(self._initial.get("id") or self._initial.get("client_id") or "").strip()
-        return not bool(init_id)
+        """
+        Return the original dialog mode.
+
+        New-client detection must not depend on mutable
+        client data, EIN, SSN, or UUID availability.
+        """
+        return self._creating_new_client
     
     def _get_current_client_idx(self) -> int | None:
-        """
-        Returns the index of the current client being edited, or None if new client.
-        Used to ignore the current client when checking for duplicates.
-        """
+
         if self._is_new_client():
             return None
-        
-        if not hasattr(self.master, "items"):
+
+        uid = self._initial.get("uid")
+
+        if not uid:
             return None
-        
-        # Try multiple methods to find the client index:
-        # 1. Match by ID (check both "id" and "client_id" for compatibility)
-        init_id = str(self._initial.get("id") or self._initial.get("client_id") or "").strip()
-        if init_id:
-            for i, c in enumerate(self.master.items):
-                if not isinstance(c, dict):
-                    continue
-                c_id = str(c.get("id") or c.get("client_id") or "").strip()
-                if c_id == init_id:
-                    print(f"[ClientDialog][SAVE] Found client idx={i} by ID match: '{init_id}'")
-                    return i
-        
-        # 2. Match by EIN/SSN and name (more robust fallback)
-        init_name = str(self._initial.get("name", "")).strip()
-        init_ein = str(self._initial.get("ein", "")).strip()
-        init_ssn = str(self._initial.get("ssn", "")).strip()
-        
-        if init_name or init_ein or init_ssn:
-            try:
-                from utils.helpers import normalize_ein_digits, normalize_ssn_digits
-            except ImportError:
-                from vertex.utils.helpers import normalize_ein_digits, normalize_ssn_digits
-            
-            init_ein_norm = normalize_ein_digits(init_ein) if init_ein else ""
-            init_ssn_norm = normalize_ssn_digits(init_ssn) if init_ssn else ""
-            
-            for i, c in enumerate(self.master.items):
-                if not isinstance(c, dict):
-                    continue
-                
-                # Match by name
-                c_name = str(c.get("name", "")).strip()
-                if init_name and c_name == init_name:
-                    # Also verify EIN/SSN matches if available
-                    c_ein = str(c.get("ein", "")).strip()
-                    c_ssn = str(c.get("ssn", "")).strip()
-                    c_ein_norm = normalize_ein_digits(c_ein) if c_ein else ""
-                    c_ssn_norm = normalize_ssn_digits(c_ssn) if c_ssn else ""
-                    
-                    # If we have EIN/SSN in initial, verify it matches
-                    if init_ein_norm and c_ein_norm and init_ein_norm == c_ein_norm:
-                        print(f"[ClientDialog][SAVE] Found client idx={i} by name+EIN match: '{init_name}' / '{init_ein_norm}'")
-                        return i
-                    elif init_ssn_norm and c_ssn_norm and init_ssn_norm == c_ssn_norm:
-                        print(f"[ClientDialog][SAVE] Found client idx={i} by name+SSN match: '{init_name}' / '{init_ssn_norm}'")
-                        return i
-                    elif not init_ein_norm and not init_ssn_norm:
-                        # No EIN/SSN to verify, just match by name
-                        print(f"[ClientDialog][SAVE] Found client idx={i} by name match: '{init_name}'")
-                        return i
-        
-        print(f"[ClientDialog][SAVE] WARNING: Could not find current client index!")
-        return None
+
+        clients = getattr(self.master, "items", [])
+
+        matches = [
+            index
+            for index, client in enumerate(clients)
+            if isinstance(client, dict)
+            and client.get("uid") == uid
+        ]
+
+        return matches[0] if len(matches) == 1 else None
 
     def _persist_client_if_possible(self, client_payload: Dict[str, Any]) -> bool:
         """
@@ -1278,7 +1244,7 @@ class ClientDialog(tk.Toplevel):
             
             # Determine if this is a new client
             # Check both: explicit id field AND if EIN/SSN matches existing client
-            has_explicit_id = bool(str(self._initial.get("id") or self._initial.get("client_id") or "").strip())
+            has_explicit_id = bool(self._initial.get("uid"))
             
             # Also check if the original EIN/SSN matches an existing client (even without explicit id)
             matching_existing_idx = None
@@ -1300,7 +1266,7 @@ class ClientDialog(tk.Toplevel):
                         break
             
             # It's a new client only if there's no explicit id AND no matching EIN/SSN
-            is_new = not has_explicit_id and matching_existing_idx is None
+            is_new = self._is_new_client()
             
             print(f"[ClientDialog][SAVE] Duplicate check:")
             print(f"  has_explicit_id: {has_explicit_id}")
@@ -1474,6 +1440,61 @@ class ClientDialog(tk.Toplevel):
             "id": this_id,
         }
         
+        # Preserve all existing client attributes that are
+        # not explicitly edited by this dialog.
+
+        import copy
+
+        try:
+            from vertex.utils.helpers import (
+                generate_client_uid,
+                validate_client_uid,
+            )
+        except ModuleNotFoundError:
+            from utils.helpers import (
+                generate_client_uid,
+                validate_client_uid,
+            )
+
+        edited_fields = self.result
+
+        preserved = copy.deepcopy(
+            self._initial
+        )
+
+        preserved.update(edited_fields)
+
+        if self._is_new_client():
+
+            preserved["uid"] = generate_client_uid()
+
+        else:
+
+            try:
+
+                preserved["uid"] = validate_client_uid(
+                    self._initial.get("uid")
+                )
+
+            except ValueError:
+
+                self.result = None
+
+                messagebox.showerror(
+                    "Client Identity Error",
+                    "The client does not have a valid "
+                    "permanent UUID.\n\n"
+                    "Complete the client identity migration "
+                    "before editing this record.",
+                    parent=self,
+                )
+
+                return
+
+        preserved.pop("post_save_links", None)
+
+        self.result = preserved
+
         # Use ONLY the relations from the tree (new_relations), not from _initial
         # This ensures that removed relations are actually removed
         print(f"[ClientDialog][LINK] _save: Processing relations")

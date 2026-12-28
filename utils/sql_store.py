@@ -401,6 +401,152 @@ def write_import_snapshot(
                 ),
             )
 
+def migrate_client_uids(
+    *,
+    dry_run: bool = True,
+) -> dict:
+    """
+    Assign permanent UUIDs to existing encrypted client records.
+
+    Creates a protected backup before making changes.
+
+    Does not modify tasks, account managers, monthly state,
+    match rules, or existing client attributes.
+    """
+
+    import copy
+
+    try:
+        from vertex.utils.helpers import (
+            assign_missing_client_uids,
+            validate_client_uids,
+        )
+    except ModuleNotFoundError:
+        from utils.helpers import (
+            assign_missing_client_uids,
+            validate_client_uids,
+        )
+
+    if not sql_db_ready():
+        raise DatabaseLockedError(
+            "The encrypted database is unavailable."
+        )
+
+    stats = {
+        "total_clients": 0,
+        "existing_uids": 0,
+        "assigned_uids": 0,
+        "backup_created": False,
+        "dry_run": dry_run,
+        "committed": False,
+    }
+
+    with import_transaction() as conn:
+
+        before = read_import_snapshot(conn)
+
+        original_clients = before["clients"]
+
+        updated_clients = copy.deepcopy(
+            original_clients
+        )
+
+        existing = validate_client_uids(
+            original_clients,
+            allow_missing=True,
+        )
+
+        assigned = assign_missing_client_uids(
+            updated_clients
+        )
+
+        stats["total_clients"] = len(
+            original_clients
+        )
+
+        stats["existing_uids"] = len(existing)
+
+        stats["assigned_uids"] = assigned
+
+        # Verify that UUID assignment is the only change.
+        for original, updated in zip(
+            original_clients,
+            updated_clients,
+        ):
+
+            original_data = dict(original)
+            updated_data = dict(updated)
+
+            original_uid = original_data.pop(
+                "uid", None
+            )
+
+            updated_uid = updated_data.pop(
+                "uid", None
+            )
+
+            if original_data != updated_data:
+                raise RuntimeError(
+                    "Unexpected client data modification."
+                )
+
+            if original_uid and original_uid != updated_uid:
+                raise RuntimeError(
+                    "An existing client UUID was changed."
+                )
+
+        if dry_run:
+            return stats
+
+        if assigned == 0:
+            return stats
+
+        backup = backup_db(
+            force=True,
+            protected=True,
+        )
+
+        if backup is None:
+            raise RuntimeError(
+                "Could not create protected migration backup."
+            )
+
+        stats["backup_created"] = True
+
+        expected = copy.deepcopy(before)
+
+        expected["clients"] = updated_clients
+
+        write_import_snapshot(
+            conn,
+            expected,
+            {"clients"},
+        )
+
+        # Verify all sections before committing.
+        after = read_import_snapshot(conn)
+
+        if after != expected:
+            raise RuntimeError(
+                "Client UUID migration verification failed."
+            )
+
+        validate_client_uids(
+            after["clients"]
+        )
+
+    stats["committed"] = True
+
+    LOG.info(
+        "Client UUID migration committed: "
+        "total=%s existing=%s assigned=%s",
+        stats["total_clients"],
+        stats["existing_uids"],
+        stats["assigned_uids"],
+    )
+
+    return stats
+
 def _init_schema(conn: Any) -> None:
     conn.executescript(
         """
@@ -549,9 +695,28 @@ def load_clients_payloads() -> list:
 
 
 def save_clients_payloads(clients: list) -> None:
+
+    try:
+        from vertex.utils.helpers import (
+            validate_client_uids,
+        )
+    except ModuleNotFoundError:
+        from utils.helpers import (
+            validate_client_uids,
+        )
+
+    validate_client_uids(clients)
+
     backup_db()
+
     with _connect() as conn:
-        _replace_list(conn, "clients", "client_id", clients)
+
+        _replace_list(
+            conn,
+            "clients",
+            "client_id",
+            clients,
+        )
 
 
 def load_account_managers_payloads() -> list:

@@ -106,6 +106,330 @@ def normalize_ssn_digits(s: str) -> str:
     """Extract SSN digits, return last 9 digits."""
     return "".join(PHONE_DIGITS_RE.findall(s or ""))[-9:]
 
+def generate_client_uid() -> str:
+    """Generate a permanent internal client identity."""
+    import uuid
+
+    return str(uuid.uuid4())
+
+
+def validate_client_uid(value) -> str:
+    """Validate an existing canonical UUID without changing it."""
+    import uuid
+
+    if not isinstance(value, str):
+        raise ValueError("Client UUID must be a string.")
+
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError("Invalid client UUID.") from exc
+
+    if parsed.int == 0 or str(parsed) != value:
+        raise ValueError("Invalid canonical client UUID.")
+
+    return value
+
+
+def validate_client_uids(
+    clients: list,
+    *,
+    allow_missing: bool = False,
+) -> set[str]:
+    """Validate client identities and reject duplicate UUIDs."""
+
+    if not isinstance(clients, list):
+        raise TypeError("Clients must be a list.")
+
+    seen = set()
+
+    for index, client in enumerate(clients):
+
+        if not isinstance(client, dict):
+            raise ValueError(
+                f"Invalid client record at index {index}."
+            )
+
+        uid = client.get("uid")
+
+        if uid is None or uid == "":
+            if allow_missing:
+                continue
+
+            raise ValueError(
+                f"Client at index {index} has no UUID."
+            )
+
+        uid = validate_client_uid(uid)
+
+        if uid in seen:
+            raise ValueError(
+                f"Duplicate client UUID at index {index}."
+            )
+
+        seen.add(uid)
+
+    return seen
+
+
+def assign_missing_client_uids(clients: list) -> int:
+    """
+    Assign UUIDs only to records without an existing UUID.
+
+    Existing identities are never regenerated.
+    """
+
+    used = validate_client_uids(
+        clients,
+        allow_missing=True,
+    )
+
+    assigned = 0
+
+    for client in clients:
+
+        if client.get("uid"):
+            continue
+
+        uid = generate_client_uid()
+
+        while uid in used:
+            uid = generate_client_uid()
+
+        client["uid"] = uid
+
+        used.add(uid)
+
+        assigned += 1
+
+    validate_client_uids(clients)
+
+    return assigned
+
+def get_permanent_client_uid(client: dict) -> str:
+    """Return the client's validated permanent UUID."""
+
+    if not isinstance(client, dict):
+        raise TypeError("Invalid client record.")
+
+    return validate_client_uid(
+        client.get("uid")
+    )
+
+
+def resolve_client_idx_by_permanent_uid(
+    uid: str,
+    clients: list,
+) -> int | None:
+    """
+    Resolve a permanent UUID to the client's current list index.
+
+    Never falls back to names, EINs, SSNs or stored indices.
+    """
+
+    try:
+        uid = validate_client_uid(uid)
+
+    except ValueError:
+        return None
+
+    matches = [
+        index
+        for index, client in enumerate(clients or [])
+        if isinstance(client, dict)
+        and client.get("uid") == uid
+    ]
+
+    if len(matches) != 1:
+        return None
+
+    return matches[0]
+
+
+def task_belongs_to_client_uid(
+    task: dict,
+    client: dict,
+) -> bool:
+    """Check permanent task ownership exclusively by UUID."""
+
+    if not isinstance(task, dict):
+        return False
+
+    if not isinstance(client, dict):
+        return False
+
+    if task.get("association_type") != "client":
+        return False
+
+    try:
+
+        task_uid = validate_client_uid(
+            task.get("client_uid")
+        )
+
+        client_uid = validate_client_uid(
+            client.get("uid")
+        )
+
+    except ValueError:
+
+        return False
+
+    return task_uid == client_uid
+
+
+def resolve_task_owner_idx(
+    task: dict,
+    clients: list,
+) -> int | None:
+    """Resolve the current client index from task ownership."""
+
+    if not isinstance(task, dict):
+        return None
+
+    if task.get("association_type") != "client":
+        return None
+
+    return resolve_client_idx_by_permanent_uid(
+        task.get("client_uid"),
+        clients,
+    )
+
+
+def resolve_task_owner(
+    task: dict,
+    clients: list,
+) -> dict | None:
+    """Return the registered client that owns this task."""
+
+    idx = resolve_task_owner_idx(
+        task,
+        clients,
+    )
+
+    if idx is None:
+        return None
+
+    return clients[idx]
+
+
+def effective_task_association(
+    task: dict,
+    clients: list,
+) -> str:
+    """
+    Determine the effective association without modifying
+    the task or automatically repairing its ownership.
+    """
+
+    if not isinstance(task, dict):
+        return "invalid"
+
+    association = task.get("association_type")
+    uid = task.get("client_uid")
+
+    if association == "standalone":
+
+        return (
+            "standalone"
+            if uid is None
+            else "invalid"
+        )
+
+    if association == "orphaned":
+
+        if uid is not None:
+
+            try:
+                validate_client_uid(uid)
+
+            except ValueError:
+                return "invalid"
+
+        return "orphaned"
+
+    if association == "client":
+
+        try:
+            validate_client_uid(uid)
+
+        except ValueError:
+            return "invalid"
+
+        owner = resolve_task_owner(
+            task,
+            clients,
+        )
+
+        return (
+            "client"
+            if owner is not None
+            else "orphaned"
+        )
+
+    if (
+        "association_type" not in task
+        and "client_uid" not in task
+    ):
+        return "legacy"
+
+    return "invalid"
+
+
+def make_task_client_association(
+    client: dict,
+) -> dict:
+    """
+    Construct ownership fields following an explicit
+    selection of a registered client.
+    """
+
+    uid = get_permanent_client_uid(client)
+
+    return {
+        "association_type": "client",
+        "client_uid": uid,
+    }
+
+
+def make_standalone_task_association() -> dict:
+    """Construct an intentionally independent association."""
+
+    return {
+        "association_type": "standalone",
+        "client_uid": None,
+    }
+
+
+def task_owner_display_name(
+    task: dict,
+    clients: list,
+) -> str:
+    """
+    Display the current owner's name when available.
+
+    Historical names are display information only.
+    """
+
+    owner = resolve_task_owner(
+        task,
+        clients,
+    )
+
+    if owner is not None:
+
+        name = str(
+            owner.get("name") or ""
+        ).strip()
+
+        if name:
+            return name
+
+    return str(
+        task.get("client_name")
+        or task.get("company_name")
+        or ""
+    ).strip()
 
 def canonical_client_id(client: dict) -> str:
     """Stable task ownership key: ein:<9> or ssn:<9>. Empty if unavailable."""
